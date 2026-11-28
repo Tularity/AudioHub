@@ -70,6 +70,15 @@ const MESSAGE_ANNOUNCE: u8 = 0xb;
 const MESSAGE_SIGNALING: u8 = 0xc;
 const MESSAGE_DELAY_REQ: u8 = 0x1;
 const MESSAGE_DELAY_RESP: u8 = 0x9;
+/// controlField of Apple's Delay_Req (0, not the 1588 value 1; Apple's
+/// receiver as the iPad's IPv6 slave, 2026-11-28 capture).
+const CONTROL_DELAY_REQ_APPLE: u8 = 0x00;
+/// Interval requests over IPv6 to a sender's link-local grandmaster port:
+/// Apple's receiver sent exactly one "set to initial" request and the iPad
+/// started Sync 67 ms later (2026-11-28 IPv6 capture). One more each
+/// [`INTERVAL_REQUEST_PERIOD`] while no Sync/Follow_Up came back covers a
+/// lost datagram; never more than this many in all.
+const IPV6_INTERVAL_REQUESTS_MAX: u64 = 5;
 /// Delay_Resp: header, receiveTimestamp, requestingPortIdentity.
 const PTP_DELAY_RESP_BYTES: usize = PTP_SYNC_BYTES + 10;
 /// controlField of Delay_Resp (IEEE 1588-2008 table 23).
@@ -241,6 +250,11 @@ enum Message {
     /// End-to-end delay request of a slave (macOS TimeSync as our slave
     /// sends one per Sync on 319 and does not lock without the answers).
     DelayReq { header: Header },
+    /// A master's answer to our Delay_Req (IPv6 slave path); counted only.
+    DelayResp {
+        header: Header,
+        requesting: PortIdentity,
+    },
 }
 
 /// grandmasterClockQuality of an Announce (IEEE 1588-2008 5.3.7).
@@ -539,6 +553,10 @@ pub(crate) struct SenderClockStatus {
     pub(crate) interval_requests: u64,
     /// Delay_Req messages from it (a slave of ours measuring path delay).
     pub(crate) delay_requests: u64,
+    /// Delay_Resp messages from it (answers to our IPv6 Delay_Req).
+    pub(crate) delay_responses: u64,
+    /// It announced over IPv6 (its link-local port).
+    pub(crate) announced_over_ipv6: bool,
     /// This receiver as the peer's PTP master, if it ever was.
     pub(crate) master: Option<MasterSummary>,
 }
@@ -567,6 +585,12 @@ impl fmt::Display for SenderClockStatus {
         )?;
         if self.delay_requests > 0 {
             write!(f, " delay_req={}", self.delay_requests)?;
+        }
+        if self.delay_responses > 0 {
+            write!(f, " delay_resp={}", self.delay_responses)?;
+        }
+        if self.announced_over_ipv6 {
+            f.write_str(" ipv6=announced")?;
         }
         if let Some(master) = self.master {
             write!(f, " master={master}")?;
@@ -646,6 +670,35 @@ struct SenderClockTarget {
     status: SenderClockStatus,
     requests: Option<RequestSchedule>,
     last_announce: Option<LastAnnounce>,
+    /// The session's accepted IPv6 link-local timing peers (the sender's own
+    /// fe80 address from SETUP/SETPEERS): its IPv6 PTP port.
+    link_local_peers: Vec<IpAddr>,
+    /// Interval requests to the sender's IPv6 grandmaster port.
+    requests_v6: Option<Ipv6RequestSchedule>,
+}
+
+impl SenderClockTarget {
+    /// Datagrams from `ip` belong to this session's sender.
+    fn matches(&self, ip: IpAddr) -> bool {
+        self.peer == ip || self.link_local_peers.contains(&ip)
+    }
+}
+
+/// Interval requests to a sender's IPv6 link-local grandmaster port (see
+/// [`IPV6_INTERVAL_REQUESTS_MAX`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv6RequestSchedule {
+    to: SocketAddr,
+    due: Instant,
+    sent: u64,
+    /// A Sync or Follow_Up came from that port: no more requests.
+    answered: bool,
+}
+
+impl Ipv6RequestSchedule {
+    fn pending(&self) -> bool {
+        !self.answered && self.sent < IPV6_INTERVAL_REQUESTS_MAX
+    }
 }
 
 /// One interval request due now.
@@ -833,6 +886,8 @@ impl SenderClockRegistry {
             status: SenderClockStatus::default(),
             requests: None,
             last_announce: None,
+            link_local_peers: Vec::new(),
+            requests_v6: None,
         });
         SenderClockWatch {
             registry: Arc::clone(self),
@@ -855,9 +910,78 @@ impl SenderClockRegistry {
     /// Apply `update` to every live session whose control peer is `peer`.
     fn observe(&self, peer: IpAddr, mut update: impl FnMut(&mut SenderClockTarget)) {
         let mut state = self.lock();
-        for target in state.targets.iter_mut().filter(|target| target.peer == peer) {
+        for target in state.targets.iter_mut().filter(|target| target.matches(peer)) {
             update(target);
         }
+    }
+
+    /// The session's accepted timing peers changed (SETUP, SETPEERS): keep
+    /// its IPv6 link-local ones.
+    fn set_link_local_peers(&self, id: u64, peers: &[IpAddr]) {
+        let mut state = self.lock();
+        if let Some(target) = state.targets.iter_mut().find(|target| target.id == id) {
+            target.link_local_peers = peers
+                .iter()
+                .copied()
+                .filter(|peer| matches!(peer, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80))
+                .collect();
+        }
+    }
+
+    /// An Announce from `clock` arrived over IPv6 from `from`. Marks the
+    /// sessions it belongs to as announcing over IPv6 (no master mode for
+    /// them, and an active one yields: their sender runs PTP on IPv6) and,
+    /// when it names itself grandmaster, starts the IPv6 interval requests.
+    /// Returns whether requests started, and the master modes ended.
+    fn note_ipv6_announce(
+        &self,
+        from: SocketAddr,
+        clock: AnnouncedClock,
+        own_identity: u64,
+        now: Instant,
+    ) -> (bool, Vec<MasterChange>) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let mut started = false;
+        let mut peers = Vec::new();
+        for target in state.targets.iter_mut().filter(|target| target.link_local_peers.contains(&from.ip())) {
+            target.status.announced_over_ipv6 = true;
+            peers.push(target.peer);
+            if clock.clock == clock.grandmaster && clock.grandmaster != own_identity && target.requests_v6.is_none() {
+                target.requests_v6 = Some(Ipv6RequestSchedule {
+                    to: from,
+                    due: now,
+                    sent: 0,
+                    answered: false,
+                });
+                started = true;
+            }
+        }
+        let mut changes = Vec::new();
+        for master in state
+            .masters
+            .iter_mut()
+            .filter(|master| peers.contains(&master.peer) && master.mode == MasterMode::Active)
+        {
+            master.mode = MasterMode::Yielded("sender_announces_over_ipv6");
+            changes.push(MasterChange::Yielded {
+                peer: master.peer,
+                reason: "sender_announces_over_ipv6",
+                after: now.saturating_duration_since(master.entered_at),
+                summary: master.summary(),
+            });
+        }
+        (started, changes)
+    }
+
+    /// Whether `ip` is the IPv6 grandmaster port of a session (it announced
+    /// itself over IPv6): we are its slave there and measure path delay with
+    /// Delay_Req as Apple's receiver does.
+    fn ipv6_grandmaster_port(&self, ip: IpAddr) -> bool {
+        self.lock()
+            .targets
+            .iter()
+            .any(|target| target.requests_v6.is_some_and(|schedule| schedule.to.ip() == ip))
     }
 
     /// Start the request schedule of every session of `peer` that has none,
@@ -898,7 +1022,11 @@ impl SenderClockRegistry {
             .iter()
             .filter(|master| master.mode == MasterMode::Active)
             .map(|master| master.next_announce.min(master.next_sync));
-        requests.chain(masters).min()
+        let requests_v6 = state
+            .targets
+            .iter()
+            .filter_map(|target| target.requests_v6.filter(Ipv6RequestSchedule::pending).map(|schedule| schedule.due));
+        requests.chain(masters).chain(requests_v6).min()
     }
 
     /// Take every request due at `now` and advance its schedule; one per
@@ -949,6 +1077,27 @@ impl SenderClockRegistry {
                 target.status.interval_requests = count;
             }
         }
+        // IPv6: "set to initial", as Apple's receiver sends; one per
+        // destination (sessions of one sender share it).
+        let mut served_v6: Vec<SocketAddr> = Vec::new();
+        for target in state.targets.iter_mut() {
+            let Some(schedule) = target.requests_v6.as_mut() else {
+                continue;
+            };
+            if !schedule.pending() || schedule.due > now {
+                continue;
+            }
+            if !served_v6.contains(&schedule.to) {
+                served_v6.push(schedule.to);
+                due.push(DueRequest {
+                    to: schedule.to,
+                    intervals: INTERVAL_REQUEST_INITIAL,
+                });
+            }
+            schedule.sent += 1;
+            schedule.due = now + INTERVAL_REQUEST_PERIOD;
+            target.status.interval_requests += 1;
+        }
         due
     }
 
@@ -968,7 +1117,11 @@ impl SenderClockRegistry {
         }
         for peer in peers {
             let mut sessions = state.targets.iter().filter(|target| target.peer == peer);
-            if !self.force_master && sessions.clone().any(|target| target.status.timing_messages() > 0) {
+            if !self.force_master
+                && sessions
+                    .clone()
+                    .any(|target| target.status.timing_messages() > 0 || target.status.announced_over_ipv6)
+            {
                 continue;
             }
             let Some((announce, first)) = sessions.find_map(|target| {
@@ -1196,6 +1349,11 @@ impl SenderClockWatch {
     pub(crate) fn status(&self) -> Option<SenderClockStatus> {
         self.registry.status(self.id)
     }
+
+    /// The session's accepted timing peers (SETUP, SETPEERS).
+    pub(crate) fn set_peers(&self, peers: &[IpAddr]) {
+        self.registry.set_link_local_peers(self.id, peers);
+    }
 }
 
 impl Drop for SenderClockWatch {
@@ -1345,6 +1503,22 @@ fn master_follow_up_apple_like(identity: u64, sequence: u16, corrected_ns: u64) 
     let mut packet = master_follow_up(identity, sequence, corrected_ns - correction_ns);
     packet[8..16].copy_from_slice(&((correction_ns as i64) << 16).to_be_bytes());
     packet[60..76].copy_from_slice(&APPLE_FOLLOW_UP_GM_CHANGE_FIELDS);
+    packet
+}
+
+/// Delay_Req of this receiver as an IPv6 slave, byte for byte as Apple's
+/// receiver sends it to the iPad (2026-11-28 IPv6 capture): flags 0x0408,
+/// controlField 0, logMessageInterval -3, zero originTimestamp.
+fn delay_req(identity: u64, sequence: u16) -> [u8; PTP_SYNC_BYTES] {
+    let mut packet = [0u8; PTP_SYNC_BYTES];
+    write_master_header(
+        &mut packet,
+        MESSAGE_DELAY_REQ,
+        APPLE_UNICAST_FLAGS,
+        identity,
+        sequence,
+        (CONTROL_DELAY_REQ_APPLE, MASTER_SYNC_LOG_INTERVAL),
+    );
     packet
 }
 
@@ -2122,6 +2296,9 @@ pub(crate) struct PtpObserver {
     /// Delay_Resp messages built on receipt, sent right after (peer, to,
     /// message).
     delay_responses: Vec<(IpAddr, SocketAddr, [u8; PTP_DELAY_RESP_BYTES])>,
+    /// Delay_Req to send (IPv6 slave path), and their sequenceId.
+    delay_requests: Vec<SocketAddr>,
+    delay_req_sequence: u16,
 }
 
 impl PtpObserver {
@@ -2150,6 +2327,8 @@ impl PtpObserver {
             request_failure_logged: false,
             master_failure_logged: false,
             delay_responses: Vec::new(),
+            delay_requests: Vec::new(),
+            delay_req_sequence: 1,
         }
     }
 
@@ -2346,6 +2525,7 @@ impl PtpObserver {
                 received = recv_optional(event_v6.as_ref(), &mut event6) => {
                     if let Some((length, peer)) = tolerate_reset(received)? {
                         self.receive(&event6[..length], peer, PTP_EVENT_PORT, Instant::now());
+                        self.send_delay_requests(event_v6.as_ref()).await;
                     }
                 }
                 received = recv_optional(general_v6.as_ref(), &mut general6) => {
@@ -2355,7 +2535,7 @@ impl PtpObserver {
                 }
                 _ = tokio::time::sleep_until(next_request.unwrap_or_else(Instant::now).into()), if next_request.is_some() => {
                     let now = Instant::now();
-                    self.send_due_requests(&general_socket, now).await;
+                    self.send_due_requests(&general_socket, general_v6.as_ref(), now).await;
                     self.send_master_due(&event_socket, &general_socket, now).await;
                 }
                 _ = prune_tick.tick() => {
@@ -2371,11 +2551,15 @@ impl PtpObserver {
     /// socket to be writable (a `try_send_to` on a socket that has only been
     /// read can report `WouldBlock`), bounded so a stuck socket cannot stall
     /// the receive path.
-    async fn send_due_requests(&mut self, socket: &UdpSocket, now: Instant) {
+    async fn send_due_requests(&mut self, socket: &UdpSocket, socket_v6: Option<&UdpSocket>, now: Instant) {
         for request in self.clocks.take_due(now) {
             let packet = interval_request(self.own_identity, self.request_sequence, request.intervals);
             self.request_sequence = self.request_sequence.wrapping_add(1);
-            let result = send_datagram(socket, &packet, request.to).await;
+            let result = match (request.to.is_ipv6(), socket_v6) {
+                (false, _) => send_datagram(socket, &packet, request.to).await,
+                (true, Some(socket_v6)) => send_datagram(socket_v6, &packet, request.to).await,
+                (true, None) => Err(io::Error::new(io::ErrorKind::Unsupported, "no IPv6 PTP socket")),
+            };
             let sent = match result {
                 Ok(_) => true,
                 Err(error) => {
@@ -2614,6 +2798,68 @@ impl PtpObserver {
         }
     }
 
+    /// The IPv6 slave path (Apple's receiver as the iPad's slave, 2026-11-28
+    /// IPv6 capture): a session's sender announcing itself as grandmaster
+    /// from its link-local address gets an interval request (its Sync starts
+    /// only then), and each of its two-step Syncs a Delay_Req (end-to-end
+    /// delay measurement; the iPad answers with Delay_Resp, which is only
+    /// counted: the offset of a single receiver does not need it).
+    fn update_ipv6_slave(&mut self, peer: SocketAddr, message: Message, received_at: Instant) {
+        match message {
+            Message::Announce {
+                header, grandmaster, ..
+            } => {
+                let clock = AnnouncedClock {
+                    from: peer,
+                    clock: header.source.clock,
+                    grandmaster,
+                };
+                let (started, changes) = self.clocks.note_ipv6_announce(peer, clock, self.own_identity, received_at);
+                if started {
+                    log::info!(
+                        target: "audiohub_airplay::airplay2",
+                        "AirPlay 2 PTP sender clock {:016x} announces itself as grandmaster over IPv6 from {peer}; sending an 802.1AS message interval request (initial) there as port {:016x}:{OWN_PTP_PORT:04x}, and a Delay_Req after each of its Syncs",
+                        header.source.clock,
+                        self.own_identity
+                    );
+                }
+                for change in changes {
+                    self.report_master(change);
+                }
+            }
+            Message::Sync {
+                one_step_origin_ns: None,
+                ..
+            } if self.clocks.ipv6_grandmaster_port(peer.ip()) => {
+                if let SocketAddr::V6(v6) = peer {
+                    let mut to = v6;
+                    to.set_port(PTP_EVENT_PORT);
+                    self.delay_requests.push(SocketAddr::V6(to));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Send the Delay_Req messages queued by `receive` (IPv6 event socket).
+    async fn send_delay_requests(&mut self, socket: Option<&UdpSocket>) {
+        for to in std::mem::take(&mut self.delay_requests) {
+            let packet = delay_req(self.own_identity, self.delay_req_sequence);
+            self.delay_req_sequence = self.delay_req_sequence.wrapping_add(1);
+            let result = match socket {
+                Some(socket) => send_datagram(socket, &packet, to).await,
+                None => Err(io::Error::new(io::ErrorKind::Unsupported, "no IPv6 PTP socket")),
+            };
+            if let Err(error) = &result {
+                log::debug!(
+                    target: "audiohub_airplay::airplay2",
+                    "AirPlay 2 PTP Delay_Req to {to} not sent: {error}"
+                );
+            }
+            crate::telemetry::record_ptp_delay_request(crate::telemetry::operation_token(), to.ip(), result.is_ok());
+        }
+    }
+
     /// Master-mode input from one parsed datagram of `peer`: Sync or
     /// Follow_Up means it is a clock source (yield); an Announce may name a
     /// better grandmaster (yield) or complete the trigger (enter).
@@ -2639,7 +2885,7 @@ impl PtpObserver {
                 },
                 received_at,
             ),
-            Message::Signaling { .. } | Message::DelayReq { .. } => None,
+            Message::Signaling { .. } | Message::DelayReq { .. } | Message::DelayResp { .. } => None,
         };
         if let Some(change) = change {
             self.report_master(change);
@@ -2658,6 +2904,11 @@ impl PtpObserver {
     /// Count one parsed datagram from `peer` for the sessions it serves.
     fn note_sender_message(&self, peer: SocketAddr, message: Message, received_at: Instant) {
         self.clocks.observe(peer.ip(), |target| {
+            if matches!(message, Message::Sync { .. } | Message::FollowUp { .. }) {
+                if let Some(schedule) = target.requests_v6.as_mut().filter(|schedule| schedule.to.ip() == peer.ip()) {
+                    schedule.answered = true;
+                }
+            }
             let status = &mut target.status;
             match message {
                 Message::Announce {
@@ -2696,6 +2947,7 @@ impl PtpObserver {
                 Message::FollowUp { .. } => status.follow_ups += 1,
                 Message::Signaling { .. } => status.signaling += 1,
                 Message::DelayReq { .. } => status.delay_requests += 1,
+                Message::DelayResp { .. } => status.delay_responses += 1,
             }
         });
     }
@@ -2745,9 +2997,10 @@ impl PtpObserver {
         }
         let expected_port = match message {
             Message::Sync { .. } | Message::DelayReq { .. } => PTP_EVENT_PORT,
-            Message::Announce { .. } | Message::FollowUp { .. } | Message::Signaling { .. } => {
-                PTP_GENERAL_PORT
-            }
+            Message::Announce { .. }
+            | Message::FollowUp { .. }
+            | Message::Signaling { .. }
+            | Message::DelayResp { .. } => PTP_GENERAL_PORT,
         };
         if local_port != expected_port {
             crate::telemetry::record_ptp_datagram(
@@ -2783,7 +3036,22 @@ impl PtpObserver {
         self.prune(received_at);
         self.note_sender_message(peer, message, received_at);
         self.update_master(peer.ip(), message, received_at);
+        if peer.is_ipv6() {
+            self.update_ipv6_slave(peer, message, received_at);
+        }
         match message {
+            Message::DelayResp { requesting, .. } => {
+                let ours = requesting.clock == self.own_identity && requesting.port == OWN_PTP_PORT;
+                crate::telemetry::record_ptp_datagram(
+                    telemetry_token,
+                    peer.ip(),
+                    peer.port(),
+                    local_port,
+                    Some(message_name),
+                    ours,
+                    if ours { "delay_resp_observed" } else { "delay_resp_not_ours" },
+                );
+            }
             Message::DelayReq { header } => {
                 // Answered only while this receiver is the peer's master.
                 let to = self.clocks.master_general_to(peer.ip());
@@ -3258,6 +3526,13 @@ fn parse_message(packet: &[u8]) -> Result<Message, PtpParseError> {
             ),
         }),
         MESSAGE_DELAY_REQ if packet.len() >= PTP_SYNC_BYTES => Ok(Message::DelayReq { header }),
+        MESSAGE_DELAY_RESP if packet.len() >= PTP_DELAY_RESP_BYTES => Ok(Message::DelayResp {
+            header,
+            requesting: PortIdentity {
+                clock: u64::from_be_bytes(packet[44..52].try_into().expect("length checked")),
+                port: u16::from_be_bytes([packet[52], packet[53]]),
+            },
+        }),
         MESSAGE_SIGNALING if packet.len() >= PTP_SIGNALING_BYTES => {
             Ok(Message::Signaling { header })
         }
@@ -3498,7 +3773,8 @@ impl Message {
             | Self::Sync { header, .. }
             | Self::FollowUp { header, .. }
             | Self::Signaling { header }
-            | Self::DelayReq { header } => header,
+            | Self::DelayReq { header }
+            | Self::DelayResp { header, .. } => header,
         }
     }
 
@@ -3516,6 +3792,7 @@ impl Message {
             Self::FollowUp { .. } => "follow_up",
             Self::Signaling { .. } => "signaling",
             Self::DelayReq { .. } => "delay_req",
+            Self::DelayResp { .. } => "delay_resp",
         }
     }
 }
@@ -4927,12 +5204,12 @@ mod tests {
         let base = Instant::now();
         // The Announce "comes from" the test socket, so requests go there.
         observer.maybe_request_sync(sender_address, IPAD_CLOCK, IPAD_CLOCK, (250, 246), base);
-        observer.send_due_requests(&general_socket, base).await;
+        observer.send_due_requests(&general_socket, None, base).await;
         observer
-            .send_due_requests(&general_socket, base + Duration::from_millis(10))
+            .send_due_requests(&general_socket, None, base + Duration::from_millis(10))
             .await;
         observer
-            .send_due_requests(&general_socket, base + INTERVAL_REQUEST_FOLLOW_DELAY)
+            .send_due_requests(&general_socket, None, base + INTERVAL_REQUEST_FOLLOW_DELAY)
             .await;
         let mut buffer = [0u8; 128];
         let mut received = Vec::new();
@@ -5392,6 +5669,102 @@ mod tests {
         assert_eq!(master_mode(&watch), Some(MasterMode::Yielded("sender_clock_sends_sync")));
         assert!(clocks2.take_master_due(at(3_000)).is_empty());
         drop(clocks);
+    }
+
+    /// Apple's receiver as the iPad's IPv6 slave (2026-11-28, iPad ->
+    /// macOS receiver over IPv6): its one interval request and a Delay_Req.
+    const APPLE_RCV_V6_REQUEST: &str = concat!(
+        "1c02003c0000040800000000000000000000000052737efca4c20008801c00010580",
+        "000000000000000000000003000c0080c20000027e7e7e030000"
+    );
+    const APPLE_RCV_V6_DELAY_REQ: &str = concat!(
+        "1102002c0000040800000000000000000000000052737efca4c20008801c000100fd",
+        "00000000000000000000"
+    );
+    /// The iPad's Delay_Resp to it (flags 0x0608, requestingPortIdentity =
+    /// the Mac's port).
+    const IPAD_V6_DELAY_RESP: &str = concat!(
+        "1902003600000608000000072c6d000000000000342b6edcbdd200088023000100fd",
+        "00000011340f113b634452737efca4c20008801c"
+    );
+
+    fn with_own_port(text: &str, sequence: u16) -> Vec<u8> {
+        let mut packet = apple_rcv(text);
+        packet[20..28].copy_from_slice(&OWN_CLOCK.to_be_bytes());
+        packet[30..32].copy_from_slice(&sequence.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn a_sender_announcing_over_ipv6_gets_apples_slave_messages_and_no_master() {
+        let peer: IpAddr = "192.0.2.72".parse().unwrap();
+        let link_local: Ipv6Addr = "fe80::1870:9099:82bc:3991".parse().unwrap();
+        let from = SocketAddr::V6(std::net::SocketAddrV6::new(link_local, PTP_GENERAL_PORT, 0, 16));
+        let event_from = SocketAddr::V6(std::net::SocketAddrV6::new(link_local, PTP_EVENT_PORT, 0, 16));
+        let (mut observer, clocks, watch) = watched_observer(peer);
+        // SETUP/SETPEERS list the sender's own addresses.
+        watch.set_peers(&["fdf9::5".parse().unwrap(), IpAddr::V6(link_local)]);
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        // The iPad announces on both ports; IPv4 without Sync.
+        observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
+        observer.receive(&ipad_announce(1), from, PTP_GENERAL_PORT, at(1));
+        let status = watch.status().unwrap();
+        assert!(status.announced_over_ipv6 && status.announces == 2);
+        // One "set to initial" request to its IPv6 port (scope kept), the
+        // Mac's bytes but for identity and sequence.
+        let due = clocks.take_due(at(1));
+        assert!(due.contains(&DueRequest { to: from, intervals: INTERVAL_REQUEST_INITIAL }), "{due:?}");
+        assert_eq!(
+            interval_request(OWN_CLOCK, 1, INTERVAL_REQUEST_INITIAL).to_vec(),
+            with_own_port(APPLE_RCV_V6_REQUEST, 1)
+        );
+        // No answer: once more a second later.
+        assert!(!clocks.take_due(at(500)).iter().any(|request| request.to == from));
+        assert!(clocks.take_due(at(1_001)).iter().any(|request| request.to == from));
+        // Its Sync over IPv6: a Delay_Req back to its 319, no more requests.
+        let mut ipad_sync = sync_from(IPAD_CLOCK, 1);
+        ipad_sync[28..30].copy_from_slice(&0x8023u16.to_be_bytes());
+        observer.receive(&ipad_sync, event_from, PTP_EVENT_PORT, at(1_100));
+        assert_eq!(observer.delay_requests, vec![event_from]);
+        assert_eq!(delay_req(OWN_CLOCK, 1).to_vec(), with_own_port(APPLE_RCV_V6_DELAY_REQ, 1));
+        assert!(clocks.take_due(at(10_000)).iter().all(|request| request.to != from));
+        // Never master mode, however long the IPv4 port stays silent.
+        for ms in [2_000u64, 3_000, 4_000] {
+            observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(ms));
+        }
+        observer.evaluate_masters(at(4_000));
+        assert_eq!(master_mode(&watch), None);
+        // Its Delay_Resp: parsed and counted; one for another port is not ours.
+        let mut resp = hex::decode(IPAD_V6_DELAY_RESP).unwrap();
+        resp[44..52].copy_from_slice(&OWN_CLOCK.to_be_bytes());
+        resp[52..54].copy_from_slice(&OWN_PTP_PORT.to_be_bytes());
+        assert!(matches!(
+            parse_message(&resp),
+            Ok(Message::DelayResp { requesting: PortIdentity { clock: OWN_CLOCK, port: OWN_PTP_PORT }, .. })
+        ));
+        observer.receive(&resp, from, PTP_GENERAL_PORT, at(4_100));
+        assert_eq!(watch.status().unwrap().delay_responses, 1);
+        assert!(watch.status().unwrap().to_string().contains(" delay_resp=1 ipv6=announced"));
+    }
+
+    #[test]
+    fn an_ipv6_announce_ends_a_master_mode_started_on_ipv4() {
+        let peer: IpAddr = "192.0.2.73".parse().unwrap();
+        let link_local: IpAddr = "fe80::1870:9099:82bc:3992".parse().unwrap();
+        let (mut observer, _clocks, watch) = watched_observer(peer);
+        watch.set_peers(&[link_local]);
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
+        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(2_000));
+        assert_eq!(master_mode(&watch), Some(MasterMode::Active));
+        observer.receive(&ipad_announce(1), SocketAddr::new(link_local, PTP_GENERAL_PORT), PTP_GENERAL_PORT, at(2_100));
+        assert_eq!(master_mode(&watch), Some(MasterMode::Yielded("sender_announces_over_ipv6")));
+        // Link-local peers only: a SETPEERS IPv4 group member is not the sender.
+        watch.set_peers(&["192.0.2.99".parse().unwrap()]);
+        observer.receive(&ipad_announce(3), general("192.0.2.99".parse().unwrap()), PTP_GENERAL_PORT, at(2_200));
+        assert_eq!(watch.status().unwrap().announces, 3);
     }
 
     #[test]

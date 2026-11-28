@@ -164,6 +164,10 @@ impl SessionShared {
             .collect();
         *current = peers.clone();
         self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(watch) = self.clock_watch.as_ref() {
+            // The sender's own IPv6 link-local address is its IPv6 PTP port.
+            watch.set_peers(&peers);
+        }
         PeerSetChange {
             peers,
             added,

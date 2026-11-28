@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use uuid::Uuid;
 
-const TELEMETRY_SCHEMA_VERSION: u32 = 9;
+const TELEMETRY_SCHEMA_VERSION: u32 = 10;
 const RECENT_EVENT_LIMIT: usize = 128;
 const CONTROL_SESSION_HISTORY_LIMIT: usize = 128;
 
@@ -287,6 +287,15 @@ pub struct AirPlayTelemetryCounters {
     /// mode (end-to-end delay measurement; macOS does not lock without).
     #[serde(default)]
     pub ptp_master_delay_responses_sent: u64,
+    /// Schema 10. Delay_Req sent to a sender's IPv6 grandmaster port (this
+    /// receiver as its end-to-end slave), refused sends, and Delay_Resp
+    /// answers addressed to us.
+    #[serde(default)]
+    pub ptp_delay_requests_sent: u64,
+    #[serde(default)]
+    pub ptp_delay_request_send_failures: u64,
+    #[serde(default)]
+    pub ptp_delay_responses_received: u64,
 }
 
 /// Schema 6. PTP datagrams from one sender address, by message type, for
@@ -320,6 +329,12 @@ pub struct PtpSenderTelemetry {
     pub delay_req: u64,
     #[serde(default)]
     pub master_delay_responses_sent: u64,
+    /// Schema 10. Delay_Req sent to this sender (IPv6 slave path) and its
+    /// Delay_Resp datagrams.
+    #[serde(default)]
+    pub delay_req_sent: u64,
+    #[serde(default)]
+    pub delay_resp: u64,
 }
 
 /// Senders kept in [`AirPlayTelemetrySnapshot::ptp_senders`]; the least
@@ -982,6 +997,9 @@ struct TelemetrySlot {
     ptp_master_syncs_sent: AtomicU64,
     ptp_master_send_failures: AtomicU64,
     ptp_master_delay_responses_sent: AtomicU64,
+    ptp_delay_requests_sent: AtomicU64,
+    ptp_delay_request_send_failures: AtomicU64,
+    ptp_delay_responses_received: AtomicU64,
     /// Updated only on the PTP observer task (never a media or PCM path).
     ptp_senders: Mutex<Vec<PtpSenderTelemetry>>,
     // SETPEERS/SETPEERSX are control-plane requests. Their prepare and commit
@@ -1255,6 +1273,9 @@ impl TelemetrySlot {
             ptp_master_syncs_sent: load(&self.ptp_master_syncs_sent),
             ptp_master_send_failures: load(&self.ptp_master_send_failures),
             ptp_master_delay_responses_sent: load(&self.ptp_master_delay_responses_sent),
+            ptp_delay_requests_sent: load(&self.ptp_delay_requests_sent),
+            ptp_delay_request_send_failures: load(&self.ptp_delay_request_send_failures),
+            ptp_delay_responses_received: load(&self.ptp_delay_responses_received),
         };
         let ptp_senders = self
             .ptp_senders
@@ -1390,6 +1411,9 @@ impl TelemetrySlot {
             &self.ptp_master_syncs_sent,
             &self.ptp_master_send_failures,
             &self.ptp_master_delay_responses_sent,
+            &self.ptp_delay_requests_sent,
+            &self.ptp_delay_request_send_failures,
+            &self.ptp_delay_responses_received,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -2252,6 +2276,7 @@ pub(crate) fn record_ptp_datagram(
     }
     match message {
         Some("signaling") => increment(&guard.slot.ptp_signaling_observed),
+        Some("delay_resp") if accepted => increment(&guard.slot.ptp_delay_responses_received),
         Some("sync_one_step") if accepted => {
             increment(&guard.slot.ptp_sync_one_step_observed);
         }
@@ -2292,6 +2317,7 @@ fn count_ptp_datagram(
         Some("follow_up") => entry.follow_up += 1,
         Some("signaling") => entry.signaling += 1,
         Some("delay_req") => entry.delay_req += 1,
+        Some("delay_resp") => entry.delay_resp += 1,
         _ => {}
     }
     if !accepted {
@@ -2357,6 +2383,20 @@ pub(crate) fn record_ptp_silent_clock_warning(token: OperationToken) {
 pub(crate) fn record_ptp_clock_never_ready(token: OperationToken) {
     if let Some(guard) = telemetry().enter_token(token) {
         increment(&guard.slot.ptp_clock_never_ready_warnings);
+    }
+}
+
+/// One Delay_Req to `peer`'s IPv6 grandmaster port: `sent` is false when
+/// the socket refused it.
+pub(crate) fn record_ptp_delay_request(token: OperationToken, peer: IpAddr, sent: bool) {
+    let Some(guard) = telemetry().enter_token(token) else {
+        return;
+    };
+    if sent {
+        increment(&guard.slot.ptp_delay_requests_sent);
+        update_ptp_sender(guard.slot, peer, |entry| entry.delay_req_sent += 1);
+    } else {
+        increment(&guard.slot.ptp_delay_request_send_failures);
     }
 }
 
@@ -3052,7 +3092,7 @@ mod tests {
             }
         }
         let before = recorder.snapshot();
-        assert_eq!(before.schema_version, 9);
+        assert_eq!(before.schema_version, 10);
         assert!(Uuid::parse_str(&before.generation_marker).is_ok());
         assert_eq!(before.counters.rtsp_phase2_requests, 1);
         assert_eq!(before.recent_events.len(), RECENT_EVENT_LIMIT);
@@ -3073,7 +3113,7 @@ mod tests {
     #[test]
     fn public_snapshot_serializes_with_stable_top_level_fields() {
         let value = serde_json::to_value(Telemetry::default().snapshot()).unwrap();
-        assert_eq!(value["schema_version"], 9);
+        assert_eq!(value["schema_version"], 10);
         assert!(value["control_sessions"].is_array());
         assert!(value["control_sessions_truncated"].is_boolean());
         assert!(value["active_control_sessions"].is_array());
@@ -3126,6 +3166,9 @@ mod tests {
             "ptp_master_syncs_sent",
             "ptp_master_send_failures",
             "ptp_master_delay_responses_sent",
+            "ptp_delay_requests_sent",
+            "ptp_delay_request_send_failures",
+            "ptp_delay_responses_received",
         ] {
             assert!(value["counters"][field].is_u64(), "{field}");
         }
@@ -3134,7 +3177,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_six_to_nine_fields_deserialize_from_a_schema_five_document() {
+    fn schema_six_to_ten_fields_deserialize_from_a_schema_five_document() {
         let mut value = serde_json::to_value(Telemetry::default().snapshot()).unwrap();
         let object = value.as_object_mut().unwrap();
         assert!(object.remove("ptp_senders").is_some());
@@ -3153,6 +3196,9 @@ mod tests {
             "ptp_master_syncs_sent",
             "ptp_master_send_failures",
             "ptp_master_delay_responses_sent",
+            "ptp_delay_requests_sent",
+            "ptp_delay_request_send_failures",
+            "ptp_delay_responses_received",
         ] {
             assert!(counters.remove(field).is_some(), "{field}");
         }
@@ -3169,6 +3215,7 @@ mod tests {
         .unwrap();
         assert_eq!((entry.master_mode_entered, entry.master_syncs_sent), (0, 0));
         assert_eq!((entry.delay_req, entry.master_delay_responses_sent), (0, 0));
+        assert_eq!((entry.delay_req_sent, entry.delay_resp), (0, 0));
     }
 
     #[test]

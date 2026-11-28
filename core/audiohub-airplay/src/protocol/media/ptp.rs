@@ -24,6 +24,16 @@
 //! timeline exactly. Senders that send Sync (Mac, iPhone) never see it; a
 //! sender that starts Sync, or announces a better grandmaster, makes it
 //! yield for good (see [`MasterPort`]).
+//!
+//! IPv6: the iPad's IPv4 PTP port never syncs, as master or slave, even with
+//! Apple's own receiver; that receiver advertises only its IPv6 link-local
+//! address and the iPad then runs PTP over IPv6 as a normal Sync-sending
+//! grandmaster. The portable observer therefore also listens on IPv6
+//! [::]:319/320 when the host allows it, SETUP advertises the link-local
+//! address of the control connection's interface first
+//! ([`PtpClockSource::timing_addresses`]), and samples from a session's
+//! SETPEERS addresses (the sender's own fe80 address) are accepted like the
+//! control peer's. A clock that sends Sync on any path never gets a master.
 
 use super::buffered_clock::{rtp_delta, PlaybackAnchor};
 #[cfg(target_os = "macos")]
@@ -35,7 +45,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -99,14 +109,21 @@ const INTERVAL_REQUEST_PERIOD: Duration = Duration::from_secs(1);
 const PTP_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 /// A session's control peer that announces itself as grandmaster and has
 /// sent no Sync or Follow_Up this long after its first Announce gets this
-/// receiver as its PTP master. Senders that are clock sources send Sync
-/// within one Sync interval of announcing (macOS: 73 ms; Apple's rate is
-/// 8/s), so at 500 ms a working sender has sent about four. It must also be
-/// short: the iPad's first SETRATEANCHORTIME came 1.7-2.3 s after its first
-/// Announce on 30-win (2026-11-28 10:23Z), and it needs about two of our
-/// Announces (0.3 s at Apple's receiver) to yield and some Syncs to lock
-/// before anchoring on our timeline.
-const MASTER_TRIGGER_AFTER: Duration = Duration::from_millis(500);
+/// receiver as its PTP master, unless its clock sends Sync on another path
+/// (IPv6, see [`SenderClockRegistry::evaluate_masters`]). Senders that are
+/// clock sources send Sync within one Sync interval of announcing (macOS
+/// sender: 9 ms, 2026-11-28 capture). 2 s is long because a dual-stack
+/// sender brings up its IPv6 link-local port next to the IPv4 one: the iPad
+/// as a sender sends Announce but no Sync on its IPv4 port, and Sync only on
+/// IPv6 (its own log, 2026-11-28), so master mode must not win BMCA on its
+/// IPv4 port before the IPv6 Sync is seen. Master mode never made the iPad
+/// lock, so starting it late costs nothing there.
+const MASTER_TRIGGER_AFTER: Duration = Duration::from_secs(2);
+/// A clock whose Sync/Follow_Up arrived this recently, from any address,
+/// is a clock source: it neither gets nor keeps a master.
+const TIMING_CLOCK_FRESH: Duration = Duration::from_secs(10);
+/// Distinct IPv6 PTP sources logged once each.
+const MAX_LOGGED_IPV6_SOURCES: usize = 32;
 /// logAnnounceInterval -2 and logSyncInterval -3, as Apple's receiver sends.
 const MASTER_ANNOUNCE_INTERVAL: Duration = Duration::from_millis(250);
 const MASTER_SYNC_INTERVAL: Duration = Duration::from_millis(125);
@@ -644,14 +661,16 @@ struct DueRequest {
 /// Entered once per peer, by [`SenderClockRegistry::evaluate_masters`], when
 /// one of the peer's sessions saw it announce itself as grandmaster (not
 /// this receiver) at least [`MASTER_TRIGGER_AFTER`] before, its latest
-/// Announce still does so and is fresh, and none of its sessions received a
-/// Sync or Follow_Up from it. Sends go to that peer only, from the observer's
+/// Announce still does so and is fresh, none of its sessions received a
+/// Sync or Follow_Up from it, and its clockIdentity sent none from any other
+/// address either (its IPv6 port) within [`TIMING_CLOCK_FRESH`]. Sends go to that peer only, from the observer's
 /// 319/320 sockets: Announce + Apple Signaling to its 320 every
 /// [`MASTER_ANNOUNCE_INTERVAL`], two-step Sync to its 319 and Follow_Up to its
 /// 320 every [`MASTER_SYNC_INTERVAL`], both starting at once.
 ///
-/// Yields for good (until the peer's last session ends) when the peer sends
-/// any Sync or Follow_Up, i.e. it is a clock source after all, or announces a
+/// Yields for good (until the peer's last session ends) when the peer, or
+/// its clockIdentity from any address, sends any Sync or Follow_Up, i.e. it
+/// is a clock source after all, or announces a
 /// grandmaster that beats ours by BMCA (another master appeared). Re-entering
 /// against a better silent grandmaster would only chase it. The interval
 /// request schedule to the peer pauses while active: a master does not ask
@@ -659,6 +678,9 @@ struct DueRequest {
 #[derive(Debug)]
 struct MasterPort {
     peer: IpAddr,
+    /// The peer's announcing clockIdentity: its Sync from any address
+    /// (IPv6) also ends master mode.
+    sender_clock: u64,
     /// The peer's 319 (Sync) and 320 (the rest): the latest Announce's
     /// source address and its event port.
     event_to: SocketAddr,
@@ -740,9 +762,18 @@ fn next_period(due: Instant, interval: Duration, now: Instant) -> Instant {
 struct RegistryState {
     targets: Vec<SenderClockTarget>,
     masters: Vec<MasterPort>,
+    /// clockIdentities that sent Sync/Follow_Up to this receiver, from any
+    /// address, and when last (bounded by [`MAX_CLOCK_SOURCES`]).
+    timing_clocks: Vec<(u64, Instant)>,
 }
 
 impl RegistryState {
+    fn clock_sends_timing(&self, clock: u64, now: Instant) -> bool {
+        self.timing_clocks.iter().any(|(identity, at)| {
+            *identity == clock && now.saturating_duration_since(*at) <= TIMING_CLOCK_FRESH
+        })
+    }
+
     fn master_active(&self, peer: IpAddr) -> bool {
         self.masters
             .iter()
@@ -777,6 +808,9 @@ pub(crate) struct SenderClockRegistry {
     force_master: bool,
     /// Test hook only ([`master_variant_test_hook`]); all off by default.
     variant: MasterVariant,
+    /// The observer also listens on IPv6 [::]:319/320, so SETUP may
+    /// advertise an IPv6 link-local timing address.
+    ipv6_ptp: std::sync::atomic::AtomicBool,
 }
 
 impl SenderClockRegistry {
@@ -941,6 +975,7 @@ impl SenderClockRegistry {
                 let announce = target.last_announce?;
                 let first = target.status.first_announce_at?;
                 (announce.names_itself(own_identity)
+                    && (self.force_master || !state.clock_sends_timing(announce.clock.clock, now))
                     && now.saturating_duration_since(announce.at) <= ANNOUNCE_LIFETIME
                     && now.saturating_duration_since(first) >= MASTER_TRIGGER_AFTER)
                     .then_some((announce, first))
@@ -951,6 +986,7 @@ impl SenderClockRegistry {
             let ours = master_dataset(sender, own_identity);
             state.masters.push(MasterPort {
                 peer,
+                sender_clock: announce.clock.clock,
                 event_to: SocketAddr::new(announce.clock.from.ip(), PTP_EVENT_PORT),
                 general_to: announce.clock.from,
                 ours,
@@ -976,6 +1012,47 @@ impl SenderClockRegistry {
                     silent_for: now.saturating_duration_since(first),
                 },
                 None => MasterChange::Refused { peer, sender },
+            });
+        }
+        changes
+    }
+
+    /// A Sync or Follow_Up from `clock` arrived (any address, any family).
+    /// Returns the master modes this ends: a sender whose clock sends Sync
+    /// on another path (IPv6) is a clock source.
+    fn note_timing_clock(&self, clock: u64, now: Instant) -> Vec<MasterChange> {
+        let mut state = self.lock();
+        if let Some(entry) = state.timing_clocks.iter_mut().find(|(identity, _)| *identity == clock) {
+            entry.1 = now;
+        } else {
+            if state.timing_clocks.len() >= MAX_CLOCK_SOURCES {
+                if let Some(oldest) = state
+                    .timing_clocks
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(index, _)| index)
+                {
+                    state.timing_clocks.swap_remove(oldest);
+                }
+            }
+            state.timing_clocks.push((clock, now));
+        }
+        if self.force_master {
+            return Vec::new();
+        }
+        let mut changes = Vec::new();
+        for master in state
+            .masters
+            .iter_mut()
+            .filter(|master| master.sender_clock == clock && master.mode == MasterMode::Active)
+        {
+            master.mode = MasterMode::Yielded("sender_clock_sends_sync");
+            changes.push(MasterChange::Yielded {
+                peer: master.peer,
+                reason: "sender_clock_sends_sync",
+                after: now.saturating_duration_since(master.entered_at),
+                summary: master.summary(),
             });
         }
         changes
@@ -1588,6 +1665,44 @@ impl PtpClockSource {
         self.session.as_ref()
     }
 
+    /// Addresses for SETUP timingPeerInfo. On the portable backend with IPv6
+    /// sockets, the IPv6 link-local address of the interface the control
+    /// connection arrived on comes first, then `local_ip`. Apple's receiver
+    /// advertises only its link-local address, and the iPad then runs PTP
+    /// over IPv6, which works, while its IPv4 PTP port never syncs (2026-11-28
+    /// logs). IPv4 stays in the list for senders that cannot reach a
+    /// link-local address (another subnet) or that use only the first one
+    /// they can. Without IPv6 it is `[local_ip]` as before.
+    pub(crate) fn timing_addresses(&self, local_ip: IpAddr) -> Vec<IpAddr> {
+        let mut addresses = Vec::with_capacity(2);
+        if self.backend == PtpBackendKind::Portable && self.clocks.ipv6_ptp.load(Ordering::Relaxed) {
+            if let IpAddr::V4(local) = local_ip {
+                let interfaces: Vec<(String, IpAddr)> = match if_addrs::get_if_addrs() {
+                    Ok(interfaces) => interfaces
+                        .into_iter()
+                        .map(|interface| (interface.name.clone(), interface.ip()))
+                        .collect(),
+                    Err(error) => {
+                        log::warn!(
+                            target: "audiohub_airplay::airplay2",
+                            "AirPlay 2 PTP could not enumerate local interfaces: {error}"
+                        );
+                        Vec::new()
+                    }
+                };
+                match link_local_of_interface(&interfaces, local) {
+                    Some(link_local) => addresses.push(IpAddr::V6(link_local)),
+                    None => log::info!(
+                        target: "audiohub_airplay::airplay2",
+                        "AirPlay 2 PTP: the interface of {local} has no IPv6 link-local address; advertising IPv4 only"
+                    ),
+                }
+            }
+        }
+        addresses.push(local_ip);
+        addresses
+    }
+
     /// The clockIdentity this receiver uses as a sender's PTP master (its
     /// samples carry it as grandmaster); `None` where it never is (macOS).
     pub(crate) fn master_identity(&self) -> Option<u64> {
@@ -1979,6 +2094,13 @@ impl PtpClockSource {
 pub(crate) struct PtpObserver {
     event_socket: Option<UdpSocket>,
     general_socket: Option<UdpSocket>,
+    /// IPv6 [::]:319/320 (V6ONLY), when the host allows it: Apple senders
+    /// run PTP over IPv6 link-local when the receiver advertises such an
+    /// address (the iPad's IPv4 PTP port never syncs, its IPv6 one does).
+    event_socket_v6: Option<UdpSocket>,
+    general_socket_v6: Option<UdpSocket>,
+    /// IPv6 sources already logged once.
+    logged_ipv6_sources: Vec<IpAddr>,
     samples: broadcast::Sender<PtpClockSample>,
     announcements: HashMap<(IpAddr, PortIdentity), Announcement>,
     pending_syncs: HashMap<SyncKey, PendingSync>,
@@ -2013,6 +2135,9 @@ impl PtpObserver {
         Self {
             event_socket,
             general_socket,
+            event_socket_v6: None,
+            general_socket_v6: None,
+            logged_ipv6_sources: Vec::new(),
             samples,
             announcements: HashMap::with_capacity(8),
             pending_syncs: HashMap::with_capacity(16),
@@ -2044,14 +2169,45 @@ impl PtpObserver {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let bound = Self::bind(
+            let (mut observer, source) = Self::bind(
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, PTP_EVENT_PORT)),
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, PTP_GENERAL_PORT)),
                 own_identity,
             )
             .await?;
+            observer.bind_ipv6().await;
             PLATFORM.store(PLATFORM_PORTABLE, Ordering::Relaxed);
-            Ok(bound)
+            Ok((observer, source))
+        }
+    }
+
+    /// Also listen on IPv6 [::]:319 and [::]:320. Windows creates IPv6
+    /// sockets IPV6_V6ONLY by default, so the IPv4 sockets keep their
+    /// datagrams (a dual-stack socket would fail to bind next to them and
+    /// land here as an error). Any failure leaves the receiver IPv4-only, as
+    /// before, with one log line; SETUP then advertises IPv4 only.
+    async fn bind_ipv6(&mut self) {
+        let bound = async {
+            let event = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, PTP_EVENT_PORT))).await?;
+            let general = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, PTP_GENERAL_PORT))).await?;
+            io::Result::Ok((event, general))
+        }
+        .await;
+        match bound {
+            Ok((event, general)) => {
+                let outcome = format!("event:{} general:{}", apple_ipv6_hops(&event), apple_ipv6_hops(&general));
+                self.event_socket_v6 = Some(event);
+                self.general_socket_v6 = Some(general);
+                self.clocks.ipv6_ptp.store(true, Ordering::Relaxed);
+                log::info!(
+                    target: "audiohub_airplay::airplay2",
+                    "AirPlay 2 PTP IPv6 sockets bound on [::]:319 and [::]:320 (SETUP advertises the link-local address first; hop limit 255: {outcome})"
+                );
+            }
+            Err(error) => log::warn!(
+                target: "audiohub_airplay::airplay2",
+                "AirPlay 2 PTP IPv6 unavailable ({error}); PTP stays IPv4-only and SETUP advertises IPv4 only"
+            ),
         }
     }
 
@@ -2165,8 +2321,12 @@ impl PtpObserver {
             std::future::pending::<()>().await;
             unreachable!("the macOS PTP observer future is intentionally pending")
         };
+        let event_v6 = self.event_socket_v6.take();
+        let general_v6 = self.general_socket_v6.take();
         let mut event = [0u8; 256];
         let mut general = [0u8; 512];
+        let mut event6 = [0u8; 256];
+        let mut general6 = [0u8; 512];
         let mut prune_tick = tokio::time::interval(Duration::from_millis(250));
         prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -2181,6 +2341,16 @@ impl PtpObserver {
                 received = general_socket.recv_from(&mut general) => {
                     if let Some((length, peer)) = tolerate_reset(received)? {
                         self.receive(&general[..length], peer, PTP_GENERAL_PORT, Instant::now());
+                    }
+                }
+                received = recv_optional(event_v6.as_ref(), &mut event6) => {
+                    if let Some((length, peer)) = tolerate_reset(received)? {
+                        self.receive(&event6[..length], peer, PTP_EVENT_PORT, Instant::now());
+                    }
+                }
+                received = recv_optional(general_v6.as_ref(), &mut general6) => {
+                    if let Some((length, peer)) = tolerate_reset(received)? {
+                        self.receive(&general6[..length], peer, PTP_GENERAL_PORT, Instant::now());
                     }
                 }
                 _ = tokio::time::sleep_until(next_request.unwrap_or_else(Instant::now).into()), if next_request.is_some() => {
@@ -2474,6 +2644,12 @@ impl PtpObserver {
         if let Some(change) = change {
             self.report_master(change);
         }
+        // Then the same clock from any other address (its IPv6 port).
+        if let Message::Sync { header, .. } | Message::FollowUp { header, .. } = message {
+            for change in self.clocks.note_timing_clock(header.source.clock, received_at) {
+                self.report_master(change);
+            }
+        }
         if matches!(message, Message::Announce { .. }) {
             self.evaluate_masters(received_at);
         }
@@ -2556,6 +2732,17 @@ impl PtpObserver {
             }
         };
         let message_name = message.telemetry_name();
+        if peer.is_ipv6()
+            && !self.logged_ipv6_sources.contains(&peer.ip())
+            && self.logged_ipv6_sources.len() < MAX_LOGGED_IPV6_SOURCES
+        {
+            self.logged_ipv6_sources.push(peer.ip());
+            log::info!(
+                target: "audiohub_airplay::airplay2",
+                "AirPlay 2 PTP first IPv6 datagram from {peer} ({message_name}, clock {:016x})",
+                message.header().source.clock
+            );
+        }
         let expected_port = match message {
             Message::Sync { .. } | Message::DelayReq { .. } => PTP_EVENT_PORT,
             Message::Announce { .. } | Message::FollowUp { .. } | Message::Signaling { .. } => {
@@ -3105,6 +3292,8 @@ struct MasterVariant {
 }
 
 impl MasterVariant {
+    /// Used by the test hook and unit tests only.
+    #[cfg_attr(not(feature = "airplay-test-hooks"), allow(dead_code))]
     fn parse(text: &str) -> Self {
         let (v1, v2, v3) = match text.trim().to_ascii_lowercase().as_str() {
             "v1" => (true, false, false),
@@ -3190,6 +3379,64 @@ fn master_variant_test_hook() -> MasterVariant {
     MasterVariant::default()
 }
 
+/// `socket.recv_from`, or never when there is no socket.
+async fn recv_optional(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_from(buffer).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Hop limit 255 on an IPv6 PTP socket, like the IPv4 TTL (Windows
+/// IPV6_UNICAST_HOPS). Returns what happened, for the log line.
+fn apple_ipv6_hops(socket: &UdpSocket) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, length: i32) -> i32;
+        }
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_UNICAST_HOPS: i32 = 4;
+        let hops: u32 = 255;
+        // SAFETY: a valid socket handle owned by `socket`, a 4-byte DWORD
+        // option value and its length.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_HOPS,
+                (&hops as *const u32).cast(),
+                4,
+            )
+        };
+        if result == 0 {
+            "hops=ok".to_owned()
+        } else {
+            format!("hops={}", io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = socket;
+        "hops=not_set".to_owned()
+    }
+}
+
+/// The IPv6 link-local address of the interface that owns `local`, from
+/// `(interface name, address)` pairs.
+fn link_local_of_interface(interfaces: &[(String, IpAddr)], local: Ipv4Addr) -> Option<Ipv6Addr> {
+    let name = interfaces
+        .iter()
+        .find(|(_, address)| *address == IpAddr::V4(local))
+        .map(|(name, _)| name)?;
+    interfaces.iter().find_map(|(other, address)| match address {
+        IpAddr::V6(v6) if other == name && (v6.segments()[0] & 0xffc0) == 0xfe80 => Some(*v6),
+        _ => None,
+    })
+}
+
 /// Send one datagram, waiting for the socket to be writable (a `try_send_to`
 /// on a socket that has only been read can report `WouldBlock`) at most
 /// [`PTP_SEND_TIMEOUT`].
@@ -3245,6 +3492,16 @@ enum PtpParseError {
 }
 
 impl Message {
+    fn header(self) -> Header {
+        match self {
+            Self::Announce { header, .. }
+            | Self::Sync { header, .. }
+            | Self::FollowUp { header, .. }
+            | Self::Signaling { header }
+            | Self::DelayReq { header } => header,
+        }
+    }
+
     fn telemetry_name(self) -> &'static str {
         match self {
             Self::Announce { .. } => "announce",
@@ -4860,32 +5117,32 @@ mod tests {
         let at = |ms: u64| base + Duration::from_millis(ms);
         observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
         observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(250));
-        observer.evaluate_masters(at(499));
+        observer.evaluate_masters(at(1_999));
         assert_eq!(master_mode(&watch), None, "not before the trigger");
-        observer.receive(&ipad_announce(3), general(peer), PTP_GENERAL_PORT, at(500));
+        observer.receive(&ipad_announce(3), general(peer), PTP_GENERAL_PORT, at(2_000));
         assert_eq!(master_mode(&watch), Some(MasterMode::Active));
         // Announce (+ Signaling) and Sync (+ Follow_Up) are due at once, to the
         // peer's 320 and 319, with our dataset.
-        assert_eq!(clocks.next_due(), Some(at(500)));
+        assert_eq!(clocks.next_due(), Some(at(2_000)));
         let ours = master_dataset(ipad_dataset(), OWN_CLOCK).unwrap();
         assert_eq!(
-            clocks.take_master_due(at(500)),
+            clocks.take_master_due(at(2_000)),
             vec![
                 MasterSend::Announce { peer, to: general(peer), dataset: ours, sequence: 1 },
                 MasterSend::Sync { peer, event_to: event(peer), general_to: general(peer), sequence: 1 },
             ]
         );
         // 8 Sync and 4 Announce a second.
-        assert!(clocks.take_master_due(at(624)).is_empty());
+        assert!(clocks.take_master_due(at(2_124)).is_empty());
         assert_eq!(
-            clocks.take_master_due(at(625)),
+            clocks.take_master_due(at(2_125)),
             vec![MasterSend::Sync { peer, event_to: event(peer), general_to: general(peer), sequence: 2 }]
         );
-        assert_eq!(clocks.take_master_due(at(750)).len(), 2);
+        assert_eq!(clocks.take_master_due(at(2_250)).len(), 2);
         // Interval requests (started at the first Announce) pause meanwhile.
         assert!(clocks.take_due(at(5_000)).is_empty());
         // More silent Announces (the iPad before it yields) change nothing.
-        observer.receive(&ipad_announce(4), general(peer), PTP_GENERAL_PORT, at(760));
+        observer.receive(&ipad_announce(4), general(peer), PTP_GENERAL_PORT, at(2_260));
         assert_eq!(master_mode(&watch), Some(MasterMode::Active));
         let status = watch.status().unwrap();
         assert_eq!(status.master.map(|master| (master.announces, master.syncs)), Some((2, 3)));
@@ -4926,15 +5183,15 @@ mod tests {
         let mut announce = ipad_announce(1);
         announce[53..61].copy_from_slice(&GRANDMASTER.to_be_bytes());
         observer.receive(&announce, general(relay), PTP_GENERAL_PORT, at(0));
-        observer.receive(&announce, general(relay), PTP_GENERAL_PORT, at(600));
+        observer.receive(&announce, general(relay), PTP_GENERAL_PORT, at(2_500));
         assert_eq!(master_mode(&watch), None);
 
         // Not a session's control peer.
         let stranger: IpAddr = "192.0.2.63".parse().unwrap();
         let (mut observer, clocks, _watch) = watched_observer("192.0.2.64".parse().unwrap());
         observer.receive(&ipad_announce(1), general(stranger), PTP_GENERAL_PORT, at(0));
-        observer.receive(&ipad_announce(2), general(stranger), PTP_GENERAL_PORT, at(600));
-        assert!(clocks.take_master_due(at(600)).is_empty());
+        observer.receive(&ipad_announce(2), general(stranger), PTP_GENERAL_PORT, at(2_500));
+        assert!(clocks.take_master_due(at(2_500)).is_empty());
 
         // A stale Announce (the sender went quiet) does not start it.
         let quiet: IpAddr = "192.0.2.65".parse().unwrap();
@@ -4951,16 +5208,16 @@ mod tests {
         let peer: IpAddr = "192.0.2.66".parse().unwrap();
         let (mut observer, _clocks, watch) = watched_observer(peer);
         observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
-        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(500));
+        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(2_000));
         assert_eq!(master_mode(&watch), Some(MasterMode::Active));
         // Its own worse dataset again: no change.
-        observer.receive(&ipad_announce(3), general(peer), PTP_GENERAL_PORT, at(750));
+        observer.receive(&ipad_announce(3), general(peer), PTP_GENERAL_PORT, at(2_250));
         assert_eq!(master_mode(&watch), Some(MasterMode::Active));
         // It now relays a grandmaster with priority2 237 (better than our 245).
         let mut announce = ipad_announce(4);
         announce[52] = 237;
         announce[53..61].copy_from_slice(&GRANDMASTER.to_be_bytes());
-        observer.receive(&announce, general(peer), PTP_GENERAL_PORT, at(1_000));
+        observer.receive(&announce, general(peer), PTP_GENERAL_PORT, at(2_500));
         assert_eq!(master_mode(&watch), Some(MasterMode::Yielded("better_grandmaster")));
 
         // priority1 and priority2 both 0: refused, nothing sent.
@@ -4970,9 +5227,9 @@ mod tests {
         announce[47] = 0;
         announce[52] = 0;
         observer.receive(&announce, general(floor), PTP_GENERAL_PORT, at(0));
-        observer.receive(&announce, general(floor), PTP_GENERAL_PORT, at(500));
+        observer.receive(&announce, general(floor), PTP_GENERAL_PORT, at(2_000));
         assert_eq!(master_mode(&watch), Some(MasterMode::Refused));
-        assert!(clocks.take_master_due(at(500)).is_empty());
+        assert!(clocks.take_master_due(at(2_000)).is_empty());
         assert!(watch.status().unwrap().to_string().ends_with(" master=refused"));
     }
 
@@ -4995,15 +5252,15 @@ mod tests {
         observer.receive(&request, event(peer), PTP_EVENT_PORT, at(0));
         assert!(observer.delay_responses.is_empty());
         observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
-        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(500));
+        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(2_000));
         assert_eq!(master_mode(&watch), Some(MasterMode::Active));
         // Delay_Req on the general port is a port mismatch.
-        observer.receive(&request, general(peer), PTP_GENERAL_PORT, at(600));
+        observer.receive(&request, general(peer), PTP_GENERAL_PORT, at(2_100));
         assert!(observer.delay_responses.is_empty());
-        observer.receive(&request, event(peer), PTP_EVENT_PORT, at(700));
+        observer.receive(&request, event(peer), PTP_EVENT_PORT, at(2_200));
         let (to_peer, to, response) = observer.delay_responses.pop().expect("answered");
         assert_eq!((to_peer, to), (peer, general(peer)));
-        let receive_ns = observer.timescale.time_ns(at(700));
+        let receive_ns = observer.timescale.time_ns(at(2_200));
         let mut expected = vec![0u8; PTP_DELAY_RESP_BYTES];
         expected[..4].copy_from_slice(&[0x19, 0x02, 0x00, 0x36]);
         expected[6..8].copy_from_slice(&[0x04, 0x08]);
@@ -5072,6 +5329,72 @@ mod tests {
     }
 
     #[test]
+    fn the_link_local_address_comes_from_the_control_connections_interface() {
+        let interfaces: Vec<(String, IpAddr)> = [
+            ("Ethernet 2", "10.0.0.5"),
+            ("Ethernet 2", "fdf9::5"),
+            ("Ethernet", "fe80::1"),
+            ("Ethernet 2", "fe80::874:209f:bb33:730d"),
+            ("Ethernet", "10.130.32.30"),
+        ]
+        .into_iter()
+        .map(|(name, address)| (name.to_owned(), address.parse().unwrap()))
+        .collect();
+        assert_eq!(
+            link_local_of_interface(&interfaces, "10.0.0.5".parse().unwrap()),
+            Some("fe80::874:209f:bb33:730d".parse().unwrap())
+        );
+        assert_eq!(
+            link_local_of_interface(&interfaces, "10.130.32.30".parse().unwrap()),
+            Some("fe80::1".parse().unwrap())
+        );
+        assert_eq!(link_local_of_interface(&interfaces, "192.0.2.1".parse().unwrap()), None);
+        let no_v6 = [("Wi-Fi".to_owned(), "10.1.1.1".parse().unwrap())];
+        assert_eq!(link_local_of_interface(&no_v6, "10.1.1.1".parse().unwrap()), None);
+        // Without IPv6 sockets SETUP advertises IPv4 only, as before.
+        let source = PtpClockSource::test_source();
+        assert_eq!(
+            source.timing_addresses("10.0.0.5".parse().unwrap()),
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_clock_that_syncs_over_ipv6_never_gets_a_master_on_its_ipv4_port() {
+        // The iPad: Announce without Sync on IPv4 (control peer), Sync on
+        // its IPv6 link-local port, same clockIdentity.
+        let peer: IpAddr = "192.0.2.70".parse().unwrap();
+        let link_local: IpAddr = "fe80::186b:51e5:2439:5cf8".parse().unwrap();
+        let (mut observer, clocks, watch) = watched_observer(peer);
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut ipad_sync = sync_from(IPAD_CLOCK, 1);
+        ipad_sync[28..30].copy_from_slice(&0x8011u16.to_be_bytes());
+        observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
+        observer.receive(&ipad_sync, SocketAddr::new(link_local, PTP_EVENT_PORT), PTP_EVENT_PORT, at(100));
+        for (index, ms) in [250u64, 500, 1_000, 2_000, 3_000].into_iter().enumerate() {
+            observer.receive(&ipad_announce(index as u16 + 2), general(peer), PTP_GENERAL_PORT, at(ms));
+        }
+        observer.evaluate_masters(at(3_000));
+        assert_eq!(master_mode(&watch), None, "its clock sends Sync on IPv6");
+        assert!(observer.logged_ipv6_sources.contains(&link_local));
+
+        // Without that IPv6 Sync it is mastered at 2 s, and a later IPv6
+        // Sync from the same clock ends master mode.
+        let peer: IpAddr = "192.0.2.71".parse().unwrap();
+        let (mut observer, clocks2, watch) = watched_observer(peer);
+        observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
+        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(1_999));
+        assert_eq!(master_mode(&watch), None, "not before MASTER_TRIGGER_AFTER");
+        observer.receive(&ipad_announce(3), general(peer), PTP_GENERAL_PORT, at(2_000));
+        assert_eq!(master_mode(&watch), Some(MasterMode::Active));
+        observer.receive(&ipad_sync, SocketAddr::new(link_local, PTP_EVENT_PORT), PTP_EVENT_PORT, at(2_500));
+        assert_eq!(master_mode(&watch), Some(MasterMode::Yielded("sender_clock_sends_sync")));
+        assert!(clocks2.take_master_due(at(3_000)).is_empty());
+        drop(clocks);
+    }
+
+    #[test]
     fn the_force_master_test_hook_masters_a_sender_that_sends_sync_and_ignores_its_sync() {
         let peer: IpAddr = "192.0.2.68".parse().unwrap();
         let (samples, _) = broadcast::channel(8);
@@ -5085,14 +5408,14 @@ mod tests {
         let at = |ms: u64| base + Duration::from_millis(ms);
         observer.receive(&ipad_announce(1), general(peer), PTP_GENERAL_PORT, at(0));
         observer.receive(&sync_from(IPAD_CLOCK, 1), event(peer), PTP_EVENT_PORT, at(70));
-        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(500));
+        observer.receive(&ipad_announce(2), general(peer), PTP_GENERAL_PORT, at(2_000));
         assert_eq!(master_mode(&watch), Some(MasterMode::Active));
-        observer.receive(&sync_from(IPAD_CLOCK, 2), event(peer), PTP_EVENT_PORT, at(570));
+        observer.receive(&sync_from(IPAD_CLOCK, 2), event(peer), PTP_EVENT_PORT, at(2_070));
         assert_eq!(master_mode(&watch), Some(MasterMode::Active), "its Sync is ignored");
         // A better grandmaster still wins.
         let mut announce = ipad_announce(3);
         announce[47] = 1;
-        observer.receive(&announce, general(peer), PTP_GENERAL_PORT, at(750));
+        observer.receive(&announce, general(peer), PTP_GENERAL_PORT, at(2_250));
         assert_eq!(master_mode(&watch), Some(MasterMode::Yielded("better_grandmaster")));
         // Without the hook (the release default) nothing changes.
         assert!(!force_master_test_hook() || cfg!(feature = "airplay-test-hooks"));

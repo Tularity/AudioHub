@@ -70,7 +70,7 @@ pub(crate) const SILENT_CLOCK_WARN_AFTER: Duration = Duration::from_secs(3);
 /// media stream was set up (SETUP phase two), while playing or without any
 /// PTP sample at all, gets one WARN. The stream stays connected (user
 /// decision 2026-11-28: a forced end only turned "connected, silent" into
-/// "disconnected"). 12 s leaves room for master mode (entered 0.5 s after the
+/// "disconnected"). 12 s leaves room for master mode (entered 2 s after the
 /// sender's first Announce, three Syncs 0.25 s later) and a sender anchor
 /// that arrives some seconds after SETUP.
 pub(crate) const CLOCK_NEVER_READY_WARN_AFTER: Duration = Duration::from_secs(12);

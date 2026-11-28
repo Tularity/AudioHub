@@ -3155,9 +3155,16 @@ async fn setup_response(
                     {
                         log_peer_list_applied("SETUP", peer.ip(), &ptp_clock, &applied);
                     }
+                    let timing_addresses = ptp_clock.timing_addresses(local_addr.ip());
+                    log::info!(
+                        target: "audiohub_airplay::airplay2",
+                        "AirPlay 2 PTP timing addresses advertised to {} in SETUP: {:?}",
+                        peer.ip(),
+                        timing_addresses
+                    );
                     let body = match setup_ptp_phase_one_body(
                         event_port,
-                        local_addr.ip(),
+                        &timing_addresses,
                         local_timing_peer_id,
                         &remote_timing_peer.id,
                         ptp_clock.local_port_identity(),
@@ -3637,7 +3644,7 @@ fn setup_ntp_phase_one_body(event_port: u16, timing_port: u16) -> io::Result<Vec
 
 fn setup_ptp_phase_one_body(
     event_port: u16,
-    local_ip: IpAddr,
+    addresses: &[IpAddr],
     local_timing_peer_id: &str,
     remote_timing_peer_id: &str,
     local_port_identity: Option<(u64, u16)>,
@@ -3645,7 +3652,12 @@ fn setup_ptp_phase_one_body(
     let mut peer_info = Dictionary::new();
     peer_info.insert(
         "Addresses".into(),
-        Value::Array(vec![Value::String(local_ip.to_string())]),
+        Value::Array(
+            addresses
+                .iter()
+                .map(|address| Value::String(address.to_string()))
+                .collect(),
+        ),
     );
     peer_info.insert("ID".into(), Value::String(local_timing_peer_id.to_owned()));
     peer_info.insert("DeviceType".into(), Value::Integer(0i64.into()));
@@ -6866,7 +6878,7 @@ mod tests {
     fn ptp_phase_one_encodes_the_platform_clock_port_identity_when_available() {
         let body = setup_ptp_phase_one_body(
             49_001,
-            "192.0.2.20".parse().unwrap(),
+            &["fe80::874:209f:bb33:730d".parse().unwrap(), "192.0.2.20".parse().unwrap()],
             "receiver-clock",
             "sender-clock",
             Some((0xd273_7ec2_e765_0008, 0x800c)),
@@ -6896,6 +6908,15 @@ mod tests {
                 .and_then(Value::as_signed_integer),
             Some(0x800c)
         );
+        // IPv6 link-local first (what Apple's receiver advertises), then IPv4.
+        let addresses: Vec<&str> = peer_info
+            .get("Addresses")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_string)
+            .collect();
+        assert_eq!(addresses, ["fe80::874:209f:bb33:730d", "192.0.2.20"]);
     }
 
     #[test]

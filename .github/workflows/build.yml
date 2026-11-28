@@ -224,7 +224,7 @@ jobs:
           bad=0
           for f in "${files[@]}"; do
             [ -f "$f" ] || { echo "missing shipped binary: $f"; exit 1; }
-            for marker in audiohub-fake-audio-v1 AUDIOHUB_FACTS_INJECTION_ENABLED AUDIOHUB_TEST_AIRPLAY_PTP_BACKEND AUDIOHUB_TEST_TIMESYNC_FAULT; do
+            for marker in audiohub-fake-audio-v1 audiohub-fake-video-v1 AUDIOHUB_FACTS_INJECTION_ENABLED AUDIOHUB_TEST_AIRPLAY_PTP_BACKEND AUDIOHUB_TEST_TIMESYNC_FAULT AUDIOHUB_TEST_AIRPLAY_PTP_FORCE_MASTER AUDIOHUB_TEST_AIRPLAY_PTP_MASTER_VARIANT; do
               if grep -aqF -- "$marker" "$f"; then
                 echo "FORBIDDEN test-only marker '$marker' found in $f"
                 bad=1
@@ -360,7 +360,7 @@ jobs:
             "app/src-tauri/binaries/audiohubd-$t.exe"
             "app/src-tauri/binaries/audiohub-$t.exe"
           )
-          $markers = @('audiohub-fake-audio-v1', 'AUDIOHUB_FACTS_INJECTION_ENABLED', 'AUDIOHUB_TEST_AIRPLAY_PTP_BACKEND', 'AUDIOHUB_TEST_TIMESYNC_FAULT')
+          $markers = @('audiohub-fake-audio-v1', 'audiohub-fake-video-v1', 'AUDIOHUB_FACTS_INJECTION_ENABLED', 'AUDIOHUB_TEST_AIRPLAY_PTP_BACKEND', 'AUDIOHUB_TEST_TIMESYNC_FAULT', 'AUDIOHUB_TEST_AIRPLAY_PTP_FORCE_MASTER', 'AUDIOHUB_TEST_AIRPLAY_PTP_MASTER_VARIANT')
           $bad = $false
           foreach ($f in $files) {
             if (-not (Test-Path $f)) { throw "missing shipped binary: $f" }

@@ -30,6 +30,9 @@ sha2 = "0.10"
 subtle = "2"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+# Interface addresses: SETUP advertises the IPv6 link-local address of the
+# control connection's interface (portable backend); macOS backend checks.
+if-addrs = "0.13"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
 
@@ -48,7 +51,6 @@ serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
-if-addrs = "0.13"
 libc = "0.2"
 # TimeSync.framework per-sender gPTP instances (private ObjC, resolved at
 # runtime). Already in the workspace lock through audiohub-core.

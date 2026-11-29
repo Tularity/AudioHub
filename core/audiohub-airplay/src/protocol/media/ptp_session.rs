@@ -26,21 +26,13 @@
 //!   which is what CoreMedia's `figTimeSyncClock` resync does on Apple
 //!   receivers;
 //! - fails the stream explicitly when neither is possible, instead of
-//!   holding audio forever;
-//! - maps this receiver's own timeline like any other: in master mode
-//!   (`ptp::MasterPort`) the observer publishes its own Syncs as samples of
-//!   the control peer on this receiver's clockIdentity, so an anchor on that
-//!   timeline maps exactly, and an anchor the sender made on its own silent
-//!   clock before it yielded waits for the sender's next anchor.
+//!   holding audio forever.
 //!
 //! macOS backends map inside TimeSync/CoreMedia; there the handoff delta
 //! comes from [`PtpClockSource::platform_handoff`].
 
 use super::buffered_clock::PlaybackAnchor;
-use super::ptp::{
-    PlatformHandoff, PtpClockError, PtpClockMapper, PtpClockSample, PtpClockSource,
-    SenderClockStatus, SenderClockWatch,
-};
+use super::ptp::{PlatformHandoff, PtpClockError, PtpClockMapper, PtpClockSample, PtpClockSource};
 use crate::telemetry::{DeadlineSource, MediaKind};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -62,18 +54,6 @@ pub(crate) const HANDOFF_MAX_OLD_AGE: Duration = Duration::from_secs(5);
 pub(crate) const HANDOFF_FAIL_GRACE: Duration = Duration::from_secs(4);
 /// A per-peer grandmaster observation older than this is not current.
 const OBSERVED_FRESH: Duration = Duration::from_secs(2);
-/// A sender that has announced for this long without a single Sync or
-/// Follow_Up gets one WARN per session: at 4 Announces and 8 Syncs a second
-/// a working clock has long produced samples by then.
-pub(crate) const SILENT_CLOCK_WARN_AFTER: Duration = Duration::from_secs(3);
-/// A portable stream that has not mapped one deadline this long after its
-/// media stream was set up (SETUP phase two), while playing or without any
-/// PTP sample at all, gets one WARN. The stream stays connected (user
-/// decision 2026-11-28: a forced end only turned "connected, silent" into
-/// "disconnected"). 12 s leaves room for master mode (entered 2 s after the
-/// sender's first Announce, three Syncs 0.25 s later) and a sender anchor
-/// that arrives some seconds after SETUP.
-pub(crate) const CLOCK_NEVER_READY_WARN_AFTER: Duration = Duration::from_secs(12);
 const MAX_CANDIDATES: usize = 4;
 const MAX_PENDING_SAMPLES: usize = 32;
 const MAX_RETIRED_TIMELINES: usize = 4;
@@ -103,10 +83,6 @@ pub(crate) struct SessionShared {
     peers: Mutex<Vec<IpAddr>>,
     /// Grandmaster the media engine currently maps through; 0 = none.
     grandmaster: AtomicU64,
-    /// The control peer's PTP traffic as the portable observer sees it
-    /// (also what makes the observer send it interval requests). `None` on
-    /// macOS backends, where TimeSync owns the ports.
-    clock_watch: Option<SenderClockWatch>,
 }
 
 /// Result of replacing a session's accepted timing peers.
@@ -124,20 +100,7 @@ impl SessionShared {
             generation: AtomicU64::new(0),
             peers: Mutex::new(Vec::new()),
             grandmaster: AtomicU64::new(0),
-            clock_watch: None,
         }
-    }
-
-    pub(crate) fn with_clock_watch(control_peer: IpAddr, watch: SenderClockWatch) -> Self {
-        Self {
-            clock_watch: Some(watch),
-            ..Self::new(control_peer)
-        }
-    }
-
-    /// What the control peer sent the portable observer so far.
-    pub(crate) fn sender_clock_status(&self) -> Option<SenderClockStatus> {
-        self.clock_watch.as_ref()?.status()
     }
 
     pub(crate) fn control_peer(&self) -> IpAddr {
@@ -164,10 +127,6 @@ impl SessionShared {
             .collect();
         *current = peers.clone();
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Some(watch) = self.clock_watch.as_ref() {
-            // The sender's own IPv6 link-local address is its IPv6 PTP port.
-            watch.set_peers(&peers);
-        }
         PeerSetChange {
             peers,
             added,
@@ -239,16 +198,8 @@ pub(crate) struct SessionPtpClock {
     /// Last `(retired, current)` translation reported at INFO.
     translation_logged: Option<(u64, u64)>,
     mapped_on_anchor: bool,
-    /// Some deadline of this stream ever mapped (any anchor).
-    ever_mapped: bool,
-    /// The wait for an anchor on this receiver's own timeline was logged.
-    own_timeline_wait_logged: bool,
     fatal_reported: bool,
     ready_logged: bool,
-    /// Samples from accepted peers since the stream started.
-    accepted_samples: u64,
-    silent_clock_warned: bool,
-    never_ready_reported: bool,
 }
 
 impl SessionPtpClock {
@@ -275,13 +226,8 @@ impl SessionPtpClock {
             change: None,
             translation_logged: None,
             mapped_on_anchor: false,
-            ever_mapped: false,
-            own_timeline_wait_logged: false,
             fatal_reported: false,
             ready_logged: false,
-            accepted_samples: 0,
-            silent_clock_warned: false,
-            never_ready_reported: false,
         }
     }
 
@@ -358,7 +304,6 @@ impl SessionPtpClock {
         if !self.accepts(sample.peer) {
             return;
         }
-        self.accepted_samples = self.accepted_samples.saturating_add(1);
         let now = now.max(sample.received_at);
         self.note_observed(sample.peer, sample.grandmaster, sample.received_at);
         let Some((current_peer, current_gm)) = self
@@ -747,21 +692,6 @@ impl SessionPtpClock {
                         .map(|(_, offset)| offset)
                 });
             let Some(old_offset) = old_offset else {
-                if Some(new_gm) == self.source.master_identity() && current.last_sample_at().is_none() {
-                    // Master mode: the sender anchored on its own clock before
-                    // it yielded to ours, and that clock never sent a sample,
-                    // so there is nothing to carry the anchor across with.
-                    // Not a failed handoff: its next anchor names our timeline.
-                    if !self.own_timeline_wait_logged {
-                        self.own_timeline_wait_logged = true;
-                        log::info!(
-                            target: "audiohub_airplay::airplay2",
-                            "AirPlay 2 PTP anchor timeline {old_gm:016x} never had a sample; this receiver is the sender's master now, waiting for an anchor on {new_gm:016x} {}",
-                            self.describe(now)
-                        );
-                    }
-                    return;
-                }
                 self.fail_change(now, "old_mapping_unavailable");
                 return;
             };
@@ -897,7 +827,6 @@ impl SessionPtpClock {
             }
             if result.is_ok() {
                 self.mapped_on_anchor = true;
-                self.ever_mapped = true;
             }
             return Ok((DeadlineSource::Platform, result));
         }
@@ -906,7 +835,6 @@ impl SessionPtpClock {
         let result = mapper.deadline_for_rtp(now, *anchor, rtp, sample_rate, telemetry_token);
         if result.is_ok() {
             self.mapped_on_anchor = true;
-            self.ever_mapped = true;
         }
         Ok((DeadlineSource::PortableMapper, result))
     }
@@ -915,11 +843,7 @@ impl SessionPtpClock {
     /// [`HANDOFF_FAIL_GRACE`] while an anchor that already mapped is
     /// playing. Returned once; the caller ends the stream so the sender sees
     /// the failure instead of silence.
-    ///
-    /// A missing clock never ends the stream; on the portable backend it is
-    /// reported by [`Self::warn_sender_clock`].
     pub(crate) fn take_fatal(&mut self, now: Instant, playing: bool) -> Option<io::Error> {
-        self.warn_sender_clock(now, playing);
         if self.fatal_reported || !playing || !self.mapped_on_anchor {
             return None;
         }
@@ -948,63 +872,6 @@ impl SessionPtpClock {
             io::ErrorKind::TimedOut,
             "PTP grandmaster changed and the session clock could not follow it",
         ))
-    }
-
-    /// Portable backend only, one WARN each per stream:
-    /// - the sender has announced for [`SILENT_CLOCK_WARN_AFTER`] without a
-    ///   single Sync/Follow_Up and no sample arrived (master mode, which
-    ///   starts earlier, supplies samples and so silences this);
-    /// - [`CLOCK_NEVER_READY_WARN_AFTER`] after the stream started no deadline
-    ///   has ever mapped, and either no sample arrived at all or a playing
-    ///   anchor is waiting (e.g. on a timeline nothing serves).
-    ///
-    /// Neither ends the stream.
-    fn warn_sender_clock(&mut self, now: Instant, playing: bool) {
-        if self.never_ready_reported || self.source.maps_on_platform() {
-            return;
-        }
-        let status = self
-            .source
-            .session()
-            .and_then(|shared| shared.sender_clock_status());
-        if !self.silent_clock_warned && self.accepted_samples == 0 {
-            if let Some((status, since)) = status.and_then(|status| {
-                status
-                    .first_announce_at
-                    .map(|at| (status, now.saturating_duration_since(at)))
-            }) {
-                if status.timing_messages() == 0 && since >= SILENT_CLOCK_WARN_AFTER {
-                    self.silent_clock_warned = true;
-                    crate::telemetry::record_ptp_silent_clock_warning(
-                        crate::telemetry::operation_token(),
-                    );
-                    log::warn!(
-                        target: "audiohub_airplay::airplay2",
-                        "AirPlay 2 PTP sender {} has announced grandmaster {} for {} ms but sent no Sync/Follow_Up ({status}) {}",
-                        self.control_peer,
-                        format_grandmaster(status.grandmaster),
-                        since.as_millis(),
-                        self.describe(now)
-                    );
-                }
-            }
-        }
-        if self.ever_mapped
-            || (self.accepted_samples > 0 && !playing)
-            || now.saturating_duration_since(self.epoch) < CLOCK_NEVER_READY_WARN_AFTER
-        {
-            return;
-        }
-        self.never_ready_reported = true;
-        crate::telemetry::record_ptp_clock_never_ready(crate::telemetry::operation_token());
-        let sender = status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
-        log::warn!(
-            target: "audiohub_airplay::airplay2",
-            "AirPlay 2 PTP clock not ready {:?} after the stream start: accepted_samples={} playing={playing} (sender {sender}); keeping the stream connected {}",
-            CLOCK_NEVER_READY_WARN_AFTER,
-            self.accepted_samples,
-            self.describe(now)
-        );
     }
 
     /// One-line diagnostics: the session's grandmaster against what the
@@ -1045,13 +912,6 @@ impl SessionPtpClock {
             let _ = write!(text, "{peer}");
         }
         text.push(']');
-        if let Some(status) = self
-            .source
-            .session()
-            .and_then(|shared| shared.sender_clock_status())
-        {
-            let _ = write!(text, " sender_clock=[{status}]");
-        }
         text
     }
 }
@@ -1419,199 +1279,6 @@ mod tests {
         run.anchor_local = anchor_local;
         let deadline = run.deadline(0).unwrap();
         assert_close(deadline, anchor_local, Duration::from_micros(200));
-    }
-
-    #[test]
-    fn a_portable_stream_without_any_sample_warns_but_is_never_ended() {
-        let clocks = Arc::new(crate::protocol::media::ptp::SenderClockRegistry::default());
-        let source = PtpClockSource::test_watched_session_source(mac(), &clocks);
-        let epoch = Instant::now();
-        let mut clock = session(source.clone(), epoch);
-        let at = |ms: u64| epoch + Duration::from_millis(ms);
-        for ms in [0, 250, 500, 750] {
-            clocks.test_note_announce(mac(), MAC_GM, at(ms));
-        }
-        assert!(clock.take_fatal(at(2_900), false).is_none());
-        assert!(!clock.silent_clock_warned);
-        assert!(clock.take_fatal(at(3_000), false).is_none());
-        assert!(clock.silent_clock_warned, "warned 3 s after the first Announce");
-        let status = source.session().unwrap().sender_clock_status().unwrap();
-        assert_eq!((status.announces, status.timing_messages()), (4, 0));
-        assert!(clock.describe(at(3_000)).contains("sender_clock=[announce=4 "));
-
-        assert!(clock
-            .take_fatal(epoch + CLOCK_NEVER_READY_WARN_AFTER - Duration::from_millis(1), false)
-            .is_none());
-        assert!(!clock.never_ready_reported);
-        assert!(
-            clock
-                .take_fatal(epoch + CLOCK_NEVER_READY_WARN_AFTER, false)
-                .is_none(),
-            "never ready only warns; the stream stays connected"
-        );
-        assert!(clock.never_ready_reported, "warned once at the deadline");
-        for minutes in 1..5 {
-            assert!(clock
-                .take_fatal(epoch + Duration::from_secs(60 * minutes), true)
-                .is_none());
-        }
-    }
-
-    #[test]
-    fn a_stream_that_received_a_sample_is_never_ended_for_a_missing_clock() {
-        let source = PtpClockSource::test_session_source(mac());
-        let epoch = Instant::now();
-        let mut clock = session(source, epoch);
-        clock.observe_sample(sample(mac(), mac_timeline(), epoch, epoch), epoch, None);
-        // Paused for a minute, no anchor, no more samples: not even a warning.
-        assert!(clock.take_fatal(epoch + Duration::from_secs(60), false).is_none());
-        assert!(!clock.never_ready_reported);
-        // Playing but never mapped: one warning, still no end.
-        assert!(clock.take_fatal(epoch + Duration::from_secs(60), true).is_none());
-        assert!(clock.never_ready_reported);
-
-        // Samples only from an unlisted peer do not count.
-        let source = PtpClockSource::test_session_source(mac());
-        let mut clock = session(source, epoch);
-        clock.observe_sample(sample(homepod(), homepod_timeline(), epoch, epoch), epoch, None);
-        assert!(clock.take_fatal(epoch + CLOCK_NEVER_READY_WARN_AFTER, false).is_none());
-        assert!(clock.never_ready_reported);
-
-        // A stream that mapped is never warned about.
-        let source = PtpClockSource::test_session_source(mac());
-        let mut run = Run::start(source, mac_timeline());
-        run.feed(&[(mac(), mac_timeline())], 4);
-        assert!(run.deadline(0).is_ok());
-        run.now += Duration::from_secs(60);
-        assert!(run.clock.take_fatal(run.now, true).is_none());
-        assert!(!run.clock.never_ready_reported);
-
-        // Platform backends (macOS TimeSync) keep their own lock watchdog.
-        let fake = Arc::new(FakePlatform::new(epoch, MAC_GM, 0x00aa_bbcc_ddee_0001));
-        let source = PtpClockSource::test_platform_source(mac(), fake);
-        let mut clock = session(source, epoch);
-        assert!(clock.take_fatal(epoch + Duration::from_secs(60), true).is_none());
-        assert!(!clock.never_ready_reported);
-    }
-
-    /// Master mode: samples of this receiver's own timeline (what the
-    /// observer publishes for its own Syncs) for the control peer.
-    fn own_samples(
-        clock: &mut SessionPtpClock,
-        own: Timeline,
-        epoch: Instant,
-        from: Instant,
-        count: usize,
-        mut anchor: Option<&mut PlaybackAnchor>,
-    ) -> Instant {
-        let mut now = from;
-        for _ in 0..count {
-            clock.observe_sample(sample(mac(), own, epoch, now), now, anchor.as_deref_mut());
-            now += SYNC;
-        }
-        now
-    }
-
-    #[test]
-    fn master_mode_maps_an_anchor_on_the_own_timeline_exactly() {
-        const OWN: u64 = 0x461d_3eff_fe6f_0c5e;
-        let clocks = Arc::new(crate::protocol::media::ptp::SenderClockRegistry::new(OWN));
-        let source = PtpClockSource::test_watched_session_source(mac(), &clocks);
-        assert_eq!(source.master_identity(), Some(OWN));
-        let epoch = Instant::now();
-        let own = Timeline {
-            grandmaster: OWN,
-            base_ns: 1_795_000_000_000_000_000,
-            ppm: 0,
-        };
-        let mut clock = session(source, epoch);
-        let now = own_samples(&mut clock, own, epoch, epoch + Duration::from_millis(5), 3, None);
-        // The sender (now our slave) anchors on our timeline.
-        let anchor_local = now + Duration::from_millis(300);
-        let mut anchor = anchor_at(own, epoch, anchor_local, 1_000);
-        clock.install_anchor(&mut anchor, now);
-        assert_eq!(clock.grandmaster(), Some(OWN));
-        let token = crate::telemetry::operation_token();
-        for frames in [0u32, 44_100, 441_000] {
-            let rtp = anchor.rtp_time.wrapping_add(frames);
-            let (kind, result) = clock.deadline(now, &mut anchor, rtp, RATE, token).unwrap();
-            assert_eq!(kind, DeadlineSource::PortableMapper);
-            // Identity mapping: exact to the nanosecond rounding of RTP.
-            assert_close(result.unwrap(), expected_play(anchor_local, frames), Duration::from_micros(1));
-        }
-        assert!(clock.take_fatal(now + Duration::from_secs(20), true).is_none());
-        assert!(!clock.never_ready_reported);
-    }
-
-    #[test]
-    fn an_anchor_on_the_senders_silent_clock_waits_for_one_on_the_own_timeline() {
-        const OWN: u64 = 0x461d_3eff_fe6f_0c5e;
-        const IPAD_GM: u64 = 0x342b_6edc_bdd2_0008;
-        let clocks = Arc::new(crate::protocol::media::ptp::SenderClockRegistry::new(OWN));
-        let source = PtpClockSource::test_watched_session_source(mac(), &clocks);
-        let epoch = Instant::now();
-        let own = Timeline {
-            grandmaster: OWN,
-            base_ns: 1_795_000_000_000_000_000,
-            ppm: 0,
-        };
-        let ipad = Timeline {
-            grandmaster: IPAD_GM,
-            base_ns: 1_234_567_000_000_000,
-            ppm: 0,
-        };
-        let mut clock = session(source, epoch);
-        // The iPad anchored on its own clock before it yielded.
-        let mut anchor = anchor_at(ipad, epoch, epoch + Duration::from_secs(2), 0);
-        clock.install_anchor(&mut anchor, epoch);
-        let now = own_samples(&mut clock, own, epoch, epoch + Duration::from_millis(5), 12, Some(&mut anchor));
-        assert_eq!(anchor.timeline_id, IPAD_GM, "nothing to rebase with");
-        assert!(clock.own_timeline_wait_logged);
-        let rtp = anchor.rtp_time;
-        assert!(clock.deadline(now, &mut anchor, rtp, RATE, crate::telemetry::operation_token()).unwrap().1.is_err());
-        assert!(clock.take_fatal(now + HANDOFF_FAIL_GRACE * 3, true).is_none(), "never mapped: no fatal");
-        // Its next anchor names our timeline: the warm mapper takes over.
-        let anchor_local = now + Duration::from_millis(400);
-        let mut anchor = anchor_at(own, epoch, anchor_local, 500);
-        clock.install_anchor(&mut anchor, now);
-        assert_eq!(clock.grandmaster(), Some(OWN));
-        let rtp = anchor.rtp_time.wrapping_add(4_410);
-        let (_, result) = clock.deadline(now, &mut anchor, rtp, RATE, crate::telemetry::operation_token()).unwrap();
-        assert_close(result.unwrap(), expected_play(anchor_local, 4_410), Duration::from_micros(1));
-    }
-
-    #[test]
-    fn after_master_mode_yields_the_senders_own_clock_takes_over_continuously() {
-        const OWN: u64 = 0x461d_3eff_fe6f_0c5e;
-        let clocks = Arc::new(crate::protocol::media::ptp::SenderClockRegistry::new(OWN));
-        let source = PtpClockSource::test_watched_session_source(mac(), &clocks);
-        let epoch = Instant::now();
-        let own = Timeline {
-            grandmaster: OWN,
-            base_ns: 1_795_000_000_000_000_000,
-            ppm: 0,
-        };
-        let mut clock = session(source, epoch);
-        let mut now = own_samples(&mut clock, own, epoch, epoch + Duration::from_millis(5), 4, None);
-        let anchor_local = now + Duration::from_millis(500);
-        let mut anchor = anchor_at(own, epoch, anchor_local, 1_000);
-        clock.install_anchor(&mut anchor, now);
-        now = own_samples(&mut clock, own, epoch, now, 4, Some(&mut anchor));
-        let token = crate::telemetry::operation_token();
-        assert!(clock.deadline(now, &mut anchor, 1_000, RATE, token).unwrap().1.is_ok());
-        // We yield (the sender started Sync on its own clock): our samples
-        // stop, the sender's begin. The anchor is rebased through local time.
-        for _ in 0..12 {
-            clock.observe_sample(sample(mac(), mac_timeline(), epoch, now), now, Some(&mut anchor));
-            now += SYNC;
-        }
-        assert_eq!(anchor.timeline_id, MAC_GM);
-        let frames = (now + Duration::from_millis(100)).duration_since(anchor_local).as_nanos()
-            * u128::from(RATE)
-            / 1_000_000_000;
-        let rtp = 1_000u32.wrapping_add(frames as u32);
-        let (_, result) = clock.deadline(now, &mut anchor, rtp, RATE, token).unwrap();
-        assert_close(result.unwrap(), expected_play(anchor_local, frames as u32), Duration::from_micros(200));
     }
 
     #[test]

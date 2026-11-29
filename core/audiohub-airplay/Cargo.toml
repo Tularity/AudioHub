@@ -30,17 +30,12 @@ sha2 = "0.10"
 subtle = "2"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
-# Interface addresses: SETUP advertises the IPv6 link-local address of the
-# control connection's interface (portable backend); macOS backend checks.
-if-addrs = "0.13"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
 
 [features]
 # Test-only fault injection for the per-sender PTP backend
-# (AUDIOHUB_TEST_AIRPLAY_PTP_BACKEND, AUDIOHUB_TEST_TIMESYNC_FAULT,
-# AUDIOHUB_TEST_AIRPLAY_PTP_FORCE_MASTER, AUDIOHUB_TEST_AIRPLAY_PTP_MASTER_VARIANT).
-# Never
+# (AUDIOHUB_TEST_AIRPLAY_PTP_BACKEND, AUDIOHUB_TEST_TIMESYNC_FAULT). Never
 # enabled by a normal dependency edge; build.rs refuses it when
 # AUDIOHUB_RELEASE_BUILD=1 and the product CI scans shipped binaries for the
 # variable names.
@@ -51,6 +46,7 @@ serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+if-addrs = "0.13"
 libc = "0.2"
 # TimeSync.framework per-sender gPTP instances (private ObjC, resolved at
 # runtime). Already in the workspace lock through audiohub-core.

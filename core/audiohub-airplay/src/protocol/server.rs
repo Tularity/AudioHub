@@ -23,8 +23,8 @@ use super::media::engine::{
     PcmOutput, PreparedTiming, PreparedType96, Type96MediaHandle, Type96Ports,
 };
 use super::media::ptp::{
-    clock_identity_from_mac, describe_observed_grandmasters, parse_timing_address,
-    PeerListApplied, PtpClockSource, PtpObserver, PtpRemoteMatch,
+    describe_observed_grandmasters, parse_timing_address, PeerListApplied, PtpClockSource,
+    PtpObserver, PtpRemoteMatch,
 };
 use super::media::setup::{self, STREAM_TYPE_REALTIME_AUDIO};
 use super::metadata::{self, Artwork, MergePolicy, NowPlayingUpdate, PatchField, TrackMetadata};
@@ -705,11 +705,10 @@ pub(crate) async fn serve(
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let ptp_identity = clock_identity_from_mac(config.mac);
     let ptp_binding = if config.ptp_test_ephemeral {
-        PtpObserver::bind_ephemeral(ptp_identity).await
+        PtpObserver::bind_ephemeral().await
     } else {
-        PtpObserver::bind_ipv4(ptp_identity).await
+        PtpObserver::bind_ipv4().await
     };
     let (ptp_observer, ptp_clock) = ptp_binding.map_err(|error| {
         io::Error::new(
@@ -2535,23 +2534,6 @@ async fn dispatch_encrypted(
                     return DispatchOutcome::reply(response_for(request, 400, "Bad Request"));
                 }
             };
-            // Which PTP timeline the sender anchors on (its own grandmaster,
-            // a relayed one, or this receiver's in master mode).
-            log::info!(
-                target: "audiohub_airplay::airplay2",
-                "AirPlay 2 rate anchor peer={} rate={} networkTimeTimelineID={} networkTimeSecs={} rtpTime={}",
-                peer.ip(),
-                u8::from(anchor.playing),
-                anchor
-                    .timeline_id
-                    .map_or_else(|| "none".to_owned(), |id| format!("{id:016x}")),
-                anchor
-                    .network_time_secs
-                    .map_or_else(|| "none".to_owned(), |secs| secs.to_string()),
-                anchor
-                    .rtp_time
-                    .map_or_else(|| "none".to_owned(), |rtp| rtp.to_string())
-            );
             let mut outcome = DispatchOutcome::reply(response_for(request, 200, "OK"));
             outcome.set_media_rate = Some(anchor);
             outcome
@@ -3155,16 +3137,9 @@ async fn setup_response(
                     {
                         log_peer_list_applied("SETUP", peer.ip(), &ptp_clock, &applied);
                     }
-                    let timing_addresses = ptp_clock.timing_addresses(local_addr.ip());
-                    log::info!(
-                        target: "audiohub_airplay::airplay2",
-                        "AirPlay 2 PTP timing addresses advertised to {} in SETUP: {:?}",
-                        peer.ip(),
-                        timing_addresses
-                    );
                     let body = match setup_ptp_phase_one_body(
                         event_port,
-                        &timing_addresses,
+                        local_addr.ip(),
                         local_timing_peer_id,
                         &remote_timing_peer.id,
                         ptp_clock.local_port_identity(),
@@ -3644,7 +3619,7 @@ fn setup_ntp_phase_one_body(event_port: u16, timing_port: u16) -> io::Result<Vec
 
 fn setup_ptp_phase_one_body(
     event_port: u16,
-    addresses: &[IpAddr],
+    local_ip: IpAddr,
     local_timing_peer_id: &str,
     remote_timing_peer_id: &str,
     local_port_identity: Option<(u64, u16)>,
@@ -3652,12 +3627,7 @@ fn setup_ptp_phase_one_body(
     let mut peer_info = Dictionary::new();
     peer_info.insert(
         "Addresses".into(),
-        Value::Array(
-            addresses
-                .iter()
-                .map(|address| Value::String(address.to_string()))
-                .collect(),
-        ),
+        Value::Array(vec![Value::String(local_ip.to_string())]),
     );
     peer_info.insert("ID".into(), Value::String(local_timing_peer_id.to_owned()));
     peer_info.insert("DeviceType".into(), Value::Integer(0i64.into()));
@@ -5136,9 +5106,6 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Condvar, Mutex as StdMutex};
-
-    /// PTP clockIdentity of the test receivers' isolated observers.
-    const TEST_PTP_IDENTITY: u64 = 0x02aa_bbff_fecc_ddee;
 
     pub(super) fn config() -> ServerConfig {
         ServerConfig {
@@ -6798,7 +6765,7 @@ mod tests {
         );
         let mut event_keys = Some(derive_event_keys(&[0x91; 64]).unwrap());
         let mut phase_one = None;
-        let (_ptp_observer, ptp_clock) = PtpObserver::bind_ephemeral(TEST_PTP_IDENTITY).await.unwrap();
+        let (_ptp_observer, ptp_clock) = PtpObserver::bind_ephemeral().await.unwrap();
         let outcome = setup_response(
             &request,
             peer,
@@ -6878,7 +6845,7 @@ mod tests {
     fn ptp_phase_one_encodes_the_platform_clock_port_identity_when_available() {
         let body = setup_ptp_phase_one_body(
             49_001,
-            &["fe80::874:209f:bb33:730d".parse().unwrap(), "192.0.2.20".parse().unwrap()],
+            "192.0.2.20".parse().unwrap(),
             "receiver-clock",
             "sender-clock",
             Some((0xd273_7ec2_e765_0008, 0x800c)),
@@ -6908,15 +6875,6 @@ mod tests {
                 .and_then(Value::as_signed_integer),
             Some(0x800c)
         );
-        // IPv6 link-local first (what Apple's receiver advertises), then IPv4.
-        let addresses: Vec<&str> = peer_info
-            .get("Addresses")
-            .and_then(Value::as_array)
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_string)
-            .collect();
-        assert_eq!(addresses, ["fe80::874:209f:bb33:730d", "192.0.2.20"]);
     }
 
     #[test]
@@ -7163,7 +7121,7 @@ mod tests {
     async fn stream_setup_prepares_live_type103_ports_and_buffer_capacity() {
         let peer: SocketAddr = "127.0.0.1:6000".parse().unwrap();
         let local: SocketAddr = "127.0.0.1:7000".parse().unwrap();
-        let (_ptp_observer, ptp_clock) = PtpObserver::bind_ephemeral(TEST_PTP_IDENTITY).await.unwrap();
+        let (_ptp_observer, ptp_clock) = PtpObserver::bind_ephemeral().await.unwrap();
         let mut phase_one = Some(PhaseOneState::Ptp(ptp_clock));
 
         let mut stream = Dictionary::new();
@@ -7326,7 +7284,7 @@ mod tests {
             }),
         );
 
-        let (_observer, clock) = PtpObserver::bind_ephemeral(TEST_PTP_IDENTITY).await.unwrap();
+        let (_observer, clock) = PtpObserver::bind_ephemeral().await.unwrap();
         let mut first_phase = Some(PhaseOneState::Ptp(clock));
         let mut event_keys = None;
         let first_connection_id = crate::telemetry::ConnectionId::new();
@@ -7396,7 +7354,7 @@ mod tests {
         // Three more connections are accepted concurrently.
         let mut others = Vec::new();
         for index in 0..(MAX_ACTIVE_MEDIA_STREAMS - 1) {
-            let (_observer, clock) = PtpObserver::bind_ephemeral(TEST_PTP_IDENTITY).await.unwrap();
+            let (_observer, clock) = PtpObserver::bind_ephemeral().await.unwrap();
             let mut phase = Some(PhaseOneState::Ptp(clock));
             let mut accepted = setup_response(
                 &request,
@@ -7420,7 +7378,7 @@ mod tests {
         assert_eq!(permits.available_permits(), 0);
 
         // The fifth concurrent stream exceeds the receiver limit.
-        let (_observer, clock) = PtpObserver::bind_ephemeral(TEST_PTP_IDENTITY).await.unwrap();
+        let (_observer, clock) = PtpObserver::bind_ephemeral().await.unwrap();
         let mut second_phase = Some(PhaseOneState::Ptp(clock));
         let second_connection_id = crate::telemetry::ConnectionId::new();
         let mut second = setup_response(
@@ -7597,7 +7555,7 @@ mod tests {
             Some(BINARY_PLIST_CONTENT_TYPE),
             &binary_plist(root),
         );
-        let (_ptp_observer, ptp_clock) = PtpObserver::bind_ephemeral(TEST_PTP_IDENTITY).await.unwrap();
+        let (_ptp_observer, ptp_clock) = PtpObserver::bind_ephemeral().await.unwrap();
         let mut phase_one = Some(PhaseOneState::Ptp(ptp_clock));
         let mut event_keys = None;
         let outcome = setup_response(

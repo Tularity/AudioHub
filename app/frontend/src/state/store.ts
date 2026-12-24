@@ -30,6 +30,7 @@ import type { AppMode } from './mode';
 import { readLatency, readQuality } from '../lib/metrics';
 import { capResults, discoverKey } from '../lib/discovery';
 import { sanitizeDaemonSettings } from '../lib/airplay';
+import { loadSharePrefs, saveSharePrefs, sharePrefsChanged } from './sharePrefs';
 
 const SETTINGS_KEY = 'audiohub.ui.settings';
 
@@ -156,9 +157,7 @@ const initial: AppState = {
   pairing: null,
   discover: { running: false, results: [] },
   monitorPref: {},
-  bridgePref: {},
-  spkSourcePref: {},
-  spkBackendPref: {},
+  ...loadSharePrefs(),
   spkFault: {},
   // 系统权限。**全部只活在内存里**：授权门要在每次启动时重新探测，落盘任何
   // 「已看过」标记都会在用户撤销授权后把门永久藏起来。
@@ -177,6 +176,12 @@ export const useStore = create<AppState>()(() => initial);
 /** 命令式代码（连接层、事件回调）读当前状态用；组件一律用 useStore(选择器)。 */
 export const getState = useStore.getState;
 export const setState = useStore.setState;
+
+// One subscription covers every way these maps change: a new choice, the
+// rollback after a session that would not open, and pruning an unpaired peer.
+useStore.subscribe((state, previous) => {
+  if (sharePrefsChanged(state, previous)) saveSharePrefs(state);
+});
 
 // ---------------------------------------------------------------- 动作
 
